@@ -1,0 +1,220 @@
+# KantoPay - all player/admin-facing chat. Use & color codes and the {placeholders}
+# shown. Set any message to "" to silence it. Reload with /kantopay reload.
+# (Poll interval and API base URL are not configurable - those are server-side.
+#  Menu layouts/items come from the website dashboard, not this file.)
+
+# generic
+no-permission: "&cYou don't have permission."
+players-only: "&cOnly players can use this."
+
+# menus (/kantopay <menu>) - opened from the website dashboard
+menu-not-found: "&cThat menu is unavailable."
+# /kantopay <word> when no menu has that command. {name} is what they typed, {menus}
+# every menu command there is.
+menu-unknown: "&cNo menu called &f/kantopay {name}&c. Try: &f{menus}"
+menu-unknown-no-menus: "&cNo menu called &f/kantopay {name}&c. See what's for sale with &f/kantopay products&c, then buy with &f/buy <product>&c."
+# Nothing fetched from the store yet: no menus and no products.
+shop-not-loaded: "&cThe shop isn't loaded right now. Staff: see &f/kantopay status&c."
+# default lore the plugin adds to a product slot when the menu doesn't override it
+menu-price: "&aPrice: &f{price}"
+menu-price-sale: "&aPrice: &f{price} &7(was &m{original}&7)"
+menu-buy: "&8Click to buy"
+
+# variant chooser (shown when a product has options/variants)
+variant-title: "&8Choose an option: &f{product}"
+variant-back: "&7← Back"
+
+# /kantopay menus (admin diagnostic - what the plugin fetched from /menus)
+# Shown when the store IS reachable but has no menus built yet - a different problem
+# from "not connected", and a different fix.
+menus-none-built: "&7Connected to {store}, but no menus are defined. Build one in the dashboard: it shows in-game within 5 minutes, or run /kantopay reload now."
+menus-header: "&6=== Menus fetched: {count} &7(catalog: {products} product(s)) ==="
+menus-empty: "&7None cached. Check the key/connection, then /kantopay reload."
+menus-no-command: "&c(none - set a command in the dashboard)"
+menus-item: "&e- {name} &7| cmd: {command} &7| rows: {rows} | items: {items}"
+
+# payment flow (after clicking a product in a menu)
+# Said at once, while the pay link is being made (it takes a few seconds).
+buy-preparing: "&7Preparing your checkout..."
+# A second click while the first is still being made: its link is on the way.
+buy-still-preparing: "&7Still preparing your checkout. Your link will appear here in a moment; if it doesn't, try again in a few seconds."
+buy-error: "&cCould not start your purchase ({error})."
+buy-no-link: "&cPayment created but no valid pay link was returned."
+buy-read-error: "&cPayment created but the response could not be read."
+pay-header: "&a&lComplete your purchase:"
+pay-amount: "&7Amount: &f{amount}"
+pay-link: "&a&l▶ Click here to pay"        # clickable - opens the pay URL
+pay-qr: "&7Or scan the QR: &f{url}"
+pay-footer: "&7Your reward is delivered automatically once payment is confirmed."
+
+# /purchases (history)
+purchases-looking: "&7Looking up purchases..."
+purchases-usage: "&cUsage: /purchases <player>"
+purchases-header: "&6=== Purchases for {player} ({count}) ==="
+purchases-none: "&7No purchases found."
+purchases-item: "&e- {product} &7({amount}) &8{date}"
+purchases-more: "&7...and {count} more."
+purchases-error: "&cPurchase lookup failed ({error})."
+purchases-read-error: "&cCould not read purchases response."
+
+# /purchases (live pending-delivery status)
+pending-header: "&6=== Pending deliveries ({count}) ==="
+pending-item: "&e- {label} &7→ {status}"
+pending-more: "&7...and {count} more."
+pending-tip: "&7Run &f/redeliver &7to claim anything waiting."
+status-ready: "&aready &7(delivering shortly)"
+status-offline: "&ewaiting &7(you're offline / join to claim)"
+status-need-slots: "&ewaiting &7(needs {slots} free slots, you have {free})"
+status-need-slots-offline: "&ewaiting &7(needs {slots} free slots; offline)"
+status-scheduled: "&9scheduled &7(due in {seconds}s)"
+
+# Sent to an online buyer whose purchase is held because their inventory is too full. Once
+# per purchase, and again when they rejoin or run /redeliver. {slots} is the room it needs,
+# {free} what they have.
+delivery-waiting-space: "&eYour purchase is waiting: make {slots} free inventory slot(s) (you have {free}) and it arrives automatically."
+
+# /redeliver
+redeliver-usage: "&cUsage: /redeliver <player>"
+redeliver-cooldown: "&7Please wait {seconds}s before trying again."
+redeliver-checking: "&7Checking for undelivered purchases..."
+# The store has nothing waiting for that name (on Paper, a purchase that is waiting shows its
+# reason instead, like /purchases).
+redeliver-none: "&7Nothing is waiting for {player}. Just paid? Confirmation can take up to a minute. Check the name you bought under."
+redeliver-unreachable: "&cCould not reach the store right now, try again shortly."
+
+# /kantopay admin
+reload-done: "&aReloaded, checking the connection..."
+# Then, once the key has been tried: this, or the Problem and Fix lines from /kantopay status.
+reload-connected: "&aConnected to {store} as {server}."
+kantopay-usage: "&cUsage: /kantopay [status|products|link|reload|menus|sendlink <player> <product...>|test-delivery <player> <command...>|celebrate <player> [product...]] or /kantopay <menu>"
+testdelivery-usage: "&cUsage: /kantopay test-delivery <player> <command...>"
+testdelivery-hint: "&7Runs a command through the same pipeline (denylist + console) without the API."
+testdelivery-empty: "&cEmpty command."
+testdelivery-blocked: "&cBlocked by command-denylist ({root}): {command}"
+testdelivery-threw: "&cTest command threw: {error}"
+testdelivery-ok: "&aTest delivery dispatched &7(returned {result}): &f{command}"
+# Why it was not run at all: no such command here, an unknown item, or its player is offline.
+testdelivery-cannot: "&cNot run: {reason}"
+
+# /kantopay status
+status-title: "&6=== KantoPay Status ==="
+status-connected: "&eConnected: &f{connected}"
+status-store: "&eStore: &f{store} &7/ &eServer: &f{server}"
+# {url} opens the Plugin download on your dashboard. A template without it gets the link
+# added at the end anyway.
+status-update: "&6Update: &fKantoPay {latest} is available (this server runs {running}). Download: &f{url}"
+status-suspended: "&cPoller SUSPENDED - bad API key (401). Fix the key and /kantopay reload."
+status-poller: "&ePoller running: &f{running}"
+status-backoff: "&eBacking off: &f{seconds}s left ({failures} consecutive failure(s))"
+status-lastpoll: "&eLast poll: &f{lastpoll}"
+status-lastpollstatus: "&eLast poll status: &f{status}"
+status-pending-fetched: "&ePending fetched last poll: &f{count}"
+status-awaiting-ack: "&eAwaiting acknowledgment: &f{count}"
+
+# /kantopay products - the catalogue you can buy from with /buy
+products-header: "&6=== Products ({count}) ==="
+products-item: "&e- {name} &7[{category}] &f{price} &8- /buy {name}"
+products-variant: "&8    · {name} &7{price}"
+products-none: "&7Connected to {store}, but it has no active products."
+products-offline: "&7Nothing cached - not connected. See &f/kantopay status&7 for why."
+
+# /buy [product...] and /kantopay sendlink <player> <product...>
+# (/buy on its own opens your store's front menu, or lists the products when you have
+#  built no menu)
+buy-console: "&cOnly players can use /buy. From console: /kantopay sendlink <player> <product...>"
+buy-not-found: "&cNo product matches \"{query}\". Try &f/kantopay products&c. &7New products show here within 5 minutes, or staff can run &f/kantopay reload&7."
+buy-ambiguous: "&e\"{query}\" matches {count} products:"
+buy-ambiguous-item: "&7  - &f{name}"
+# A product with options can only be bought in-game, where the chooser GUI can open.
+buy-variant-offline: "&c{name} has options, so {player} must pick one in-game with /buy."
+sendlink-usage: "&cUsage: /kantopay sendlink <player> <product...>"
+sendlink-hint: "&7Sends that player a real checkout link - the console-friendly way to test a product."
+sendlink-offline: "&c{player} is not online."
+sendlink-sent: "&aCheckout link sent to {player}."
+
+# /kantopay status - the four-field problem report, shown only when something
+# is actually wrong. Symptom = what was seen, Source = which request and where
+# the key came from, Problem = the cause, Fix = what to do.
+status-symptom: "&cSymptom: &f{v}"
+status-source: "&cSource:  &f{v}"
+status-problem: "&cProblem: &f{v}"
+status-fix: "&aFix:     &f{v}"
+
+# In-game audit trail: sent to online staff (permission kantopay.notify; op level 2 on
+# Fabric/NeoForge/Forge) for every recorded delivery, from the same event that is
+# acknowledged to the dashboard. {player} {product} {id} (first 8 chars) {command}
+# {reason}. Set a template to "" to silence that line.
+staff-delivered: "&8[&6KantoPay&8] &aDelivered &7to &f{player}&7: &f{product} &8[{id}] &7ran &f{command}"
+staff-failed: "&8[&6KantoPay&8] &cFAILED &7for &f{player}&7: &f{product} &8[{id}] &7{reason} &8({command})"
+# A reward taken back: the order was refunded, charged back or disputed, or a timed package ran
+# out. {why} is refunded / chargeback / disputed / expired; the rest as above.
+staff-revoked: "&8[&6KantoPay&8] &eRemoved &7from &f{player}&7: &f{product} &8[{id}] &7({why}) ran &f{command}"
+staff-revoke-failed: "&8[&6KantoPay&8] &cREMOVAL FAILED &7for &f{player}&7: &f{product} &8[{id}] &7({why}) {reason} &8({command})"
+staff-test-prefix: "&e[TEST] "
+
+# Discord linking (/kantopay link). {error} is the API's reason.
+link-console: "&cOnly players can link a Discord account - the server has to vouch that you are online."
+link-error: "&cCould not start Discord linking ({error})."
+link-read-error: "&cThe linking response could not be read."
+link-unsupported: "&cDiscord linking is not available on this store yet."
+link-label: "&b&l▶ Click here to link your Discord"
+# The same link pointed at the store: it fills your name in at checkout (and says whether
+# you are a Java or Bedrock player), so a Bedrock buyer never has to type their renamed name.
+link-store-label: "&a&l▶ Or open the store with your name already filled in"
+link-hint: "&7Personal to you and valid for 24 hours - do not share it."
+link-hint2: "&7Link once; every future purchase gives your role automatically."
+
+# Velocity only: the proxy runs the delivery-side subset, so its usage line is shorter
+# than the Spigot one (there is no shop to open on a proxy).
+kantopay-usage-proxy: "&cUsage: /kantopay [status|reload|redeliver <player>|celebrate <player> [product...]]  &7(shop commands run on the backend server)"
+# /kantopay test-delivery, shown to staff and written to the audit trail as STAFF-TEST:
+# a real command ran, without a purchase behind it. {actor} {command} {player}.
+staff-test-delivery: "&8[&6KantoPay&8] &e[STAFF TEST] &f{actor} &7ran &f{command} &7for &f{player}"
+
+# /kantopay item - the server's item catalog. {id} {name} {material} {amount} {children}
+# {count} {player} {ids} {kits} {exact} {tracked} {by} {at} {sub}.
+item-usage: "&cUsage: /kantopay item <import|edit|delete|kit|list|info|give|scan> ..."
+item-usage-hint: "&7Deliver an item from the dashboard with: &fkantopay item give <id> {player}"
+item-need-id: "&cUsage: /kantopay item {sub} <id> [display name...]"
+item-need-hand: "&cHold the item you want to store, then run this again."
+item-unknown: "&cNo item with id &f{id}&c."
+item-exists: "&cAn item with id &f{id}&c already exists. Use &f/kantopay item edit {id}&c."
+item-empty: "&7The item catalog is empty. Hold an item and run &f/kantopay item import <id>&7."
+item-list-header: "&6=== Items ({count}) ==="
+item-list-item: "&e- {id} &7{material} x{amount} &f{name}"
+item-list-kit: "&e- {id} &7[kit] &f{name} &7-> {children}"
+item-info-header: "&6=== {id} ==="
+item-info-name: "&eName: &f{name}"
+item-info-material: "&eMaterial: &f{material} &7x{amount}"
+item-info-exact: "&eExact copy stored: &f{exact}"
+item-info-tracked: "&eTracked: &f{tracked}"
+item-info-kit: "&eKit of: &f{children}"
+item-info-missing: "&cMissing ids: &f{ids}"
+item-info-audit: "&7Added by {by} on {at}"
+item-imported: "&aImported &f{id}&a: {material} x{amount}."
+item-edited: "&aUpdated &f{id}&a: {material} x{amount}."
+item-deliver-hint: "&7Deliver it from the dashboard with: &fkantopay item give {id} {player}"
+item-deleted: "&aDeleted &f{id}&a."
+item-delete-kits: "&eWarning: still named by kit(s) &f{kits}&e; they will deliver less until fixed."
+item-kit-usage: "&cUsage: /kantopay item kit <id> <item-id> [item-id...]  &7(a bundle of existing items)"
+item-kit-self: "&cA kit cannot contain itself."
+item-kit-unknown: "&cUnknown item id(s): &f{ids}"
+item-kit-saved: "&aKit &f{id}&a delivers: &f{children}"
+item-give-usage: "&cUsage: /kantopay item give <id> [player]"
+item-give-offline: "&c{player} is not online; nothing was given. Set &frequires_online&c on the product."
+item-give-missing: "&cUnknown item id(s): &f{ids}"
+item-given: "&aGave &f{count}&a item(s) of &f{id}&a to &f{player}&a."
+item-given-dropped: "&eYour inventory was full - {count} item(s) were dropped at your feet."
+item-scan-header: "&6=== Item scan ({count} player(s)) ==="
+item-scan-notag: "&7This server is older than 1.14, so delivered items carry no tag: results below are look-alike matches, not proof."
+item-scan-offline: "&c{player} is not online."
+item-scan-nobody: "&7Nobody is online to scan."
+item-scan-hit: "&a{player}&7: &f{id} &7x{amount} &a[tagged] &8{transaction}"
+item-scan-maybe: "&e{player}&7: &f{id} &7x{amount} &e[match only]"
+item-scan-total: "&7Found &a{tagged} tagged&7 and &e{match} match-only&7 item(s)."
+
+# /kantopay celebrate <player> [product...]  (preview of celebrations.yml; staff only)
+celebrate-usage: "&cUsage: /kantopay celebrate <player> [product...]"
+celebrate-preview: "&7Preview for &f{player}&7 - only you see the announcement:"
+celebrate-offline: "&c{player} is not online."
+celebrate-disabled: "&cCelebrations are off. Set enabled: true in celebrations.yml, then /kantopay reload."

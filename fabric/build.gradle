@@ -1,0 +1,113 @@
+// Use Groovy so apply plugin can pick between remap and non-remap Loom per -Pmc.
+plugins {
+    id 'java'
+    id 'net.fabricmc.fabric-loom' version '1.20.2' apply false
+    id 'net.fabricmc.fabric-loom-remap' version '1.20.2' apply false
+    id 'com.gradleup.shadow' version '9.0.0'
+}
+
+// Skip loader setup unless -Ploader=fabric (or unset).
+def loader = findProperty('loader')
+if (loader != null && loader != 'fabric') {
+    tasks.configureEach { enabled = false }
+    return
+}
+
+// One build per Minecraft version via -Pmc=<key> (defaults to latest).
+def matrix = [
+    '1.20.1' : [fabricApi: '0.92.12+1.20.1',  java: 17, obf: true, api: 'legacy', gui: '1201'],
+    '1.20.4' : [fabricApi: '0.97.3+1.20.4',   java: 17, obf: true, api: 'legacy', gui: '1201'],
+    '1.20.6' : [fabricApi: '0.100.8+1.20.6',  java: 21, obf: true, api: 'legacy', gui: '1206'],
+    '1.21.1' : [fabricApi: '0.116.17+1.21.1', java: 21, obf: true, api: 'legacy', gui: '1206'],
+    '1.21.4' : [fabricApi: '0.119.4+1.21.4',  java: 21, obf: true, api: 'legacy', gui: '1214'],
+    '1.21.5' : [fabricApi: '0.128.2+1.21.5',  java: 21, obf: true, api: 'legacy', gui: '1215'],
+    '1.21.8' : [fabricApi: '0.136.1+1.21.8',  java: 21, obf: true, api: 'legacy', gui: '1215'],
+    '1.21.10': [fabricApi: '0.138.4+1.21.10', java: 21, obf: true, api: 'legacy', gui: '12110'],
+    '1.21.11': [fabricApi: '0.141.6+1.21.11', java: 21, obf: true, api: 'modern', gui: '12110'],
+    '26.1.2' : [fabricApi: '0.155.2+26.1.2',  java: 25, obf: false, api: 'modern', gui: '26'],
+    '26.2'   : [fabricApi: '0.159.0+26.2',    java: 25, obf: false, api: 'modern', gui: '26'],
+    '26.3'   : [fabricApi: '0.169.4+26.3',    java: 25, obf: false, api: 'modern', gui: '26'],
+    '26.4'   : [fabricApi: '0.169.4+26.4',    java: 25, obf: false, api: 'modern264', gui: '264'],
+    '26.4.1' : [fabricApi: '0.169.5+26.4.1',  java: 25, obf: false, api: 'modern264', gui: '264'],
+]
+def mc = findProperty('mc') ?: matrix.keySet().last()
+def cfg = matrix[mc]
+if (cfg == null) throw new GradleException("Fabric has no build for Minecraft ${mc} - pick one of: ${matrix.keySet().join(', ')}")
+def variant = findProperty('variant') ?: 'KantoPay'
+
+apply plugin: (cfg.obf ? 'net.fabricmc.fabric-loom-remap' : 'net.fabricmc.fabric-loom')
+
+repositories {
+    mavenCentral()
+    maven { url = 'https://maven.fabricmc.net/' }
+}
+
+// mod-common is compiled INTO this module (a source dir, not a dependency), so it is
+// built against exactly this module's Minecraft.
+sourceSets.main.java.srcDirs += ['../mod-common/src/main/java', "../mod-common/src/${cfg.api}/java", "../mod-common/src/gui-${cfg.gui}/java"]
+
+// What gets shaded (the core + YAML); the Minecraft/Fabric side is never shaded.
+configurations {
+    shade
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${mc}"
+    if (cfg.obf) {
+        mappings loom.officialMojangMappings()
+        modImplementation 'net.fabricmc:fabric-loader:0.20.1'
+        modImplementation "net.fabricmc.fabric-api:fabric-api:${cfg.fabricApi}"
+    } else {
+        implementation 'net.fabricmc:fabric-loader:0.20.1'
+        implementation "net.fabricmc.fabric-api:fabric-api:${cfg.fabricApi}"
+    }
+
+    implementation project(':common')
+    shade project(':common')
+    implementation 'org.yaml:snakeyaml:2.2'
+    shade 'org.yaml:snakeyaml:2.2'
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(25)
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = cfg.java
+}
+
+processResources {
+    inputs.property 'pluginName', variant
+    inputs.property 'mc', mc
+    inputs.property 'java', cfg.java
+    filteringCharset = 'UTF-8'
+    filesMatching('fabric.mod.json') {
+        filter { line ->
+            line.replace('"name": "KantoPay"', "\"name\": \"${variant}\"")
+                .replace('@MC@', mc)
+                .replace('@JAVA@', cfg.java.toString())
+        }
+    }
+}
+
+def jarName = "${variant}-Fabric-${mc}.jar"
+
+shadowJar {
+    configurations = [project.configurations.shade]
+    relocate 'org.yaml.snakeyaml', 'dev.lonaldeo.kantopay.libs.yaml'
+}
+
+if (cfg.obf) {
+    // Loom remaps the shaded jar (Mojang names -> intermediary) into the distributable.
+    shadowJar.archiveClassifier = 'dev-shadow'
+    remapJar {
+        inputFile = shadowJar.archiveFile
+        archiveFileName = jarName
+    }
+    build.dependsOn remapJar
+} else {
+    // The shaded jar IS the mod.
+    jar.enabled = false
+    shadowJar.archiveClassifier = ''
+    shadowJar.archiveFileName = jarName
+    build.dependsOn shadowJar
+}

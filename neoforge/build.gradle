@@ -1,0 +1,106 @@
+// Use Groovy so moddev is only applied when targeting neoforge.
+plugins {
+    id 'java'
+    id 'net.neoforged.moddev' version '2.0.151' apply false
+    id 'com.gradleup.shadow' version '9.0.0'
+}
+
+// Skip loader setup unless -Ploader=neoforge (or unset).
+def loader = findProperty('loader')
+if (loader != null && loader != 'neoforge') {
+    tasks.configureEach { enabled = false }
+    return
+}
+
+// One build per Minecraft version via -Pmc=<key> (defaults to latest).
+def matrix = [
+    '1.20.4' : [neoForge: '20.4.251',   java: 17, api: 'legacy', gui: '1201', pack: '\"pack_format\": 22', mod: 'nodist', manifest: 'mods.toml'],
+    '1.20.6' : [neoForge: '20.6.141',   java: 21, api: 'legacy', gui: '1206', pack: '\"pack_format\": 32', mod: 'withdist', manifest: 'neoforge.mods.toml'],
+    '1.21.1' : [neoForge: '21.1.249',   java: 21, api: 'legacy', gui: '1206', pack: '\"pack_format\": 34', mod: 'withdist', manifest: 'neoforge.mods.toml'],
+    '1.21.4' : [neoForge: '21.4.157',   java: 21, api: 'legacy', gui: '1214', pack: '\"pack_format\": 46', mod: 'withdist', manifest: 'neoforge.mods.toml'],
+    '1.21.5' : [neoForge: '21.5.98',    java: 21, api: 'legacy', gui: '1215', pack: '\"pack_format\": 55', mod: 'withdist', manifest: 'neoforge.mods.toml'],
+    '1.21.8' : [neoForge: '21.8.54',    java: 21, api: 'legacy', gui: '1215', pack: '\"pack_format\": 64', mod: 'withdist', manifest: 'neoforge.mods.toml'],
+    '1.21.10': [neoForge: '21.10.64',   java: 21, api: 'legacy', gui: '12110', pack: '\"max_format\": 88, \"min_format\": 88', mod: 'withdist', manifest: 'neoforge.mods.toml'],
+    '1.21.11': [neoForge: '21.11.45',   java: 21, api: 'modern', gui: '12110', pack: '\"max_format\": 94, \"min_format\": [94, 1]', mod: 'withdist', manifest: 'neoforge.mods.toml'],
+    '26.1.2' : [neoForge: '26.1.2.105',      java: 25, api: 'modern', gui: '26', pack: '\"max_format\": 101, \"min_format\": [101, 1]', mod: 'withdist', manifest: 'neoforge.mods.toml'],
+    '26.2'   : [neoForge: '26.2.0.79',       java: 25, api: 'modern', gui: '26', pack: '\"max_format\": 107, \"min_format\": [107, 1]', mod: 'withdist', manifest: 'neoforge.mods.toml'],
+    '26.3'   : [neoForge: '26.3.0.119',      java: 25, api: 'modern', gui: '26', pack: '\"max_format\": 121, \"min_format\": 121', mod: 'withdist', manifest: 'neoforge.mods.toml'],
+    '26.4'   : [neoForge: '26.4.0.34-beta',  java: 25, api: 'modern264', gui: '264', pack: '\"max_format\": 129, \"min_format\": 129', mod: 'withdist', manifest: 'neoforge.mods.toml'],
+    '26.4.1' : [neoForge: '26.4.1.0-beta',   java: 25, api: 'modern264', gui: '264', pack: '\"max_format\": 129, \"min_format\": 129', mod: 'withdist', manifest: 'neoforge.mods.toml'],
+]
+def mc = findProperty('mc') ?: matrix.keySet().last()
+def cfg = matrix[mc]
+if (cfg == null) throw new GradleException("NeoForge has no build for Minecraft ${mc} - pick one of: ${matrix.keySet().join(', ')}")
+def variant = findProperty('variant') ?: 'KantoPay'
+
+apply plugin: 'net.neoforged.moddev'
+
+repositories {
+    mavenCentral()
+}
+
+neoForge {
+    version = cfg.neoForge
+}
+
+sourceSets.main.java.srcDirs = [
+    "src/${cfg.mod}/java",
+    '../mod-common/src/main/java',
+    "../mod-common/src/${cfg.api}/java",
+    "../mod-common/src/gui-${cfg.gui}/java",
+]
+
+configurations {
+    shade
+}
+
+dependencies {
+    implementation project(':common')
+    shade project(':common')
+    implementation 'org.yaml:snakeyaml:2.2'
+    shade 'org.yaml:snakeyaml:2.2'
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(25)
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = cfg.java
+}
+
+processResources {
+    def neoRange = cfg.neoForge.contains('-')
+        ? "[${cfg.neoForge},)"
+        : "[${cfg.neoForge.substring(0, cfg.neoForge.lastIndexOf('.'))},)"
+    def mcRange = "[${mc}]"
+    inputs.property 'pluginName', variant
+    inputs.property 'neoRange', neoRange
+    inputs.property 'mcRange', mcRange
+    inputs.property 'packFormat', cfg.pack
+    inputs.property 'manifestName', cfg.manifest
+    filteringCharset = 'UTF-8'
+    filesMatching('pack.mcmeta') {
+        filter { line -> line.replace('@PACKFMT@', cfg.pack) }
+    }
+    filesMatching('META-INF/neoforge.mods.toml') {
+        // The old line looks for META-INF/mods.toml and ignores the new name entirely.
+        it.path = "META-INF/${cfg.manifest}"
+        filter { line ->
+            line.replace('displayName="KantoPay"', "displayName=\"${variant}\"")
+                .replace('@NEO@', neoRange)
+                .replace('@MC@', mcRange)
+        }
+    }
+}
+
+// The shaded jar IS the mod.
+jar.enabled = false
+
+shadowJar {
+    configurations = [project.configurations.shade]
+    archiveClassifier = ''
+    archiveFileName = "${variant}-NeoForge-${mc}.jar"
+    relocate 'org.yaml.snakeyaml', 'dev.lonaldeo.kantopay.libs.yaml'
+}
+
+build.dependsOn shadowJar

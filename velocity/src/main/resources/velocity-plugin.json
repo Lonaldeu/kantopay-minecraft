@@ -1,0 +1,12 @@
+{
+  "id": "kantopay",
+  "name": "KantoPay",
+  "version": "3.13.0",
+  "description": "KantoPay store deliveries, status and redeliver on the proxy.",
+  "authors": ["lonaldeo"],
+  "main": "dev.lonaldeo.kantopay.KantoPayVelocity",
+  "dependencies": [
+    { "id": "miniplaceholders", "optional": true },
+    { "id": "floodgate", "optional": true }
+  ]
+}

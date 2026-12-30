@@ -1,0 +1,94 @@
+name: KantoPay
+version: 3.13.0
+main: dev.lonaldeo.kantopay.KantoPayPlugin
+# Supports 1.8 through latest
+api-version: "1.13"
+# Folia region-thread safe
+folia-supported: true
+# Optional integrations
+softdepend: [PlaceholderAPI, MiniPlaceholders, floodgate]
+commands:
+  kantopay:
+    description: KantoPay admin commands
+    usage: /kantopay help
+    aliases: [kp]
+  kpbuy:
+    description: Open the store, a specific menu, or start a purchase and get a checkout link + QR map
+    usage: /kpbuy [help|menu|product...|products|cart|gift|top|renew|link|goals|purchases|claim|code|giftcard]
+    permission: kantopay.buy
+  cart:
+    description: Open or manage your multi-item shopping cart
+    usage: /cart [checkout|clear|remove <n>|add <product...>]
+    permission: kantopay.cart
+  renew:
+    description: Renew an expiring or recently expired timed package
+    usage: /renew [product...]
+    permission: kantopay.renew
+  gift:
+    description: Buy a store product as a gift for another player
+    usage: /gift <player> <product...>
+    permission: kantopay.gift
+  purchases:
+    description: View a player's purchases and delivery status
+    usage: /purchases [player]
+    permission: kantopay.purchases
+  redeliver:
+    description: Re-check and deliver any pending purchases now
+    usage: /redeliver [player]
+    permission: kantopay.redeliver
+permissions:
+  kantopay.default:
+    description: Default player access to KantoPay store commands (negate to disable all player commands, or negate individual child nodes)
+    default: true
+    children:
+      kantopay.buy: true
+      kantopay.cart: true
+      kantopay.renew: true
+      kantopay.gift: true
+      kantopay.link: true
+      kantopay.goals: true
+      kantopay.top: true
+      kantopay.purchases: true
+      kantopay.redeliver: true
+  kantopay.admin:
+    description: Use /kantopay admin commands (setup, status, reload, doctor, lookup, sendlink, replay, menus, test-delivery, celebrate, lock-commands, goalbar)
+    default: op
+  kantopay.item:
+    description: Manage the item catalog (/kantopay item import|edit|delete|kit|give|scan|pull|sync)
+    default: op
+  kantopay.notify:
+    description: See the in-game audit line for every delivery (what ran, for whom, failed or not)
+    default: op
+  kantopay.buy:
+    description: Open store menus, browse products, apply promo/giftcard codes, and start checkouts (/buy, /kpbuy, /<menu>)
+    default: false
+  kantopay.cart:
+    description: Open and manage your multi-item shopping cart (/cart, /buy cart)
+    default: false
+  kantopay.renew:
+    description: Renew expiring or expired timed packages (/renew, /buy renew)
+    default: false
+  kantopay.gift:
+    description: Gift a store product to another player (/gift, /buy gift)
+    default: false
+  kantopay.link:
+    description: Link your Discord account or get a personal store link (/buy link)
+    default: false
+  kantopay.goals:
+    description: View community store goals (/buy goals)
+    default: false
+  kantopay.top:
+    description: View top supporters leaderboard (/buy top and leaderboard signs)
+    default: false
+  kantopay.purchases:
+    description: View your own purchases (/purchases, /buy purchases)
+    default: false
+  kantopay.purchases.others:
+    description: View other players' purchases (/purchases <player>)
+    default: op
+  kantopay.redeliver:
+    description: Re-check and claim your own pending deliveries (/redeliver, /buy claim)
+    default: false
+  kantopay.redeliver.others:
+    description: Force-redeliver for another player (/redeliver <player>)
+    default: op

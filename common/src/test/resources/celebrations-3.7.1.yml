@@ -1,0 +1,107 @@
+# KantoPay celebrations - the in-game party when a purchase lands.
+#
+# Nothing in this file happens until you set enabled: true below, and none of it can touch a
+# delivery: the reward is given and recorded before any of this runs. It works on every
+# platform KantoPay runs on. What a platform cannot show is skipped or shown as closely as it
+# can: a Velocity proxy has no world, so it shows the announcement, the titles and the sounds
+# only; a server older than 1.16 shows each hex color as the nearest of the 16 classic ones;
+# on Fabric, Forge and NeoForge a rocket is only launched where it can burst without hurting
+# anyone (not under a roof, and not with someone up high beside the player - they would be in
+# the blast), and the title, particles and sound play either way.
+#
+# Text anywhere below takes & color codes, hex (&#rrggbb, or &x&r&r&g&g&b&b), and these
+# MiniMessage tags - mixed freely: a code lasts until the tag around it closes.
+#   <red> <gold> <#ff5555> <color:#ff5555>  (any of the 16 color names, or a hex color)
+#   <bold> <italic> <underlined> <strikethrough> <obfuscated> <reset>
+#   <gradient:#ffaa00:#ff5555>...</gradient>   <rainbow>...</rainbow>
+# Placeholders: {player} the buyer, {product} what they bought, {count} rewards delivered.
+# Their values are shown exactly as they are: a product called "<red>VIP" is not a color.
+#
+# Only real purchases are celebrated in public. A delivery sent with the dashboard's Test button
+# plays every effect below on its player alone and announces nothing. To see all of it before
+# a real sale, run /kantopay celebrate <player> [product...]: the effects play on that player and
+# the announcement is sent to you, not the server.
+#
+# Reload with /kantopay reload.
+
+enabled: false
+
+# The announcement to the whole server. While this file is enabled it REPLACES broadcast: in
+# config.yml (message and sound) outright, so a sale is announced once. Set enabled: false here
+# to keep the effects and announce nothing at all (no GG wave either: it names the buyer).
+announcement:
+  enabled: true
+  lines:
+    - "<gradient:#ffaa00:#ff5555><bold>★ {player}</bold> just bought {product}!</gradient>"
+    - "&7Thank you for supporting the server."
+  # Played to everyone. A Bukkit Sound name (ENTITY_PLAYER_LEVELUP) or an id
+  # (minecraft:entity.player.levelup). "" for none. On a Velocity proxy, which has no list of
+  # sounds to look a name up in, the names in this file work, but a name whose id has an
+  # underscore inside a part (BLOCK_AMETHYST_BLOCK_CHIME = block.amethyst_block.chime) must be
+  # written as its id.
+  sound: "ENTITY_PLAYER_LEVELUP"
+
+# Each effect goes to "buyer" (only them) or "everyone" (every online player).
+
+title:
+  enabled: true
+  to: buyer
+  title: "<rainbow>Thank you!</rainbow>"
+  subtitle: "&fEnjoy your {product}"
+  # In ticks: 20 ticks = 1 second.
+  fade-in: 10
+  stay: 60
+  fade-out: 20
+
+fireworks:
+  enabled: true
+  to: buyer
+  count: 3                  # 1 to 10, launched at each player it goes to
+  shape: large_ball         # ball | large_ball | star | burst | creeper
+  colors: ["#ff5555", "#ffaa00", "#ffff55"]
+  trail: true
+  flicker: true
+
+particles:
+  enabled: false
+  to: buyer
+  # A particle id: totem_of_undying, happy_villager, heart, end_rod, firework, note, ... Only the
+  # player it goes to sees it. A 1.8 server knows the older ones only (heart, happy_villager,
+  # note, flame, firework, cloud, crit, portal, witch, enchant); anything newer is skipped there.
+  type: totem_of_undying
+  count: 40
+
+sound:
+  enabled: false
+  to: buyer
+  name: "UI_TOAST_CHALLENGE_COMPLETE"
+
+# After an announced purchase, "gg" typed in chat lights up for a while: a line counts when all
+# of it is one of the words below, or a run of g's ("gg", "GGGG", "gg gg"). Nothing else in chat
+# is touched. Sales delivered together share one wave, and the summary names all their buyers.
+# On a Velocity proxy the cheers are counted but not recolored: signed chat does not let a
+# proxy rewrite what players type. A /kantopay celebrate preview opens a wave of its own: only
+# its player's "gg" counts, and only you are told the count.
+gg-wave:
+  enabled: true
+  seconds: 20
+  words: ["gg", "ggs", "ggwp", "gg wp", "good game"]
+  style: rainbow            # rainbow | gradient | solid
+  colors: ["#ff55ff", "#55ffff"]   # the gradient's two ends, or the solid color (the first)
+  # Sent when the wave ends, if anyone cheered. {count} = how many players did. "" for none.
+  summary: "&d{count} player(s) cheered for {player}!"
+
+# The donation goal set in config.yml (placeholders.goal: period and target - with target: 0
+# there is no goal, and nothing here fires). Celebrated each time this server sees progress rise
+# to 100%: a new period (or a refund) that takes it back under 100% sets it up again. The first
+# look after the server starts or /kantopay reload only records where the goal stands, so a
+# goal met while the server was down, or while this was off, is never celebrated late.
+# {period} in these lines is the goal's period.
+goal:
+  enabled: false
+  lines:
+    - "<gradient:#55ff55:#55ffff><bold>Server goal reached!</bold></gradient> &7Thank you, everyone."
+  title: "<gradient:#55ff55:#55ffff>Goal reached!</gradient>"
+  subtitle: "&fThank you for supporting the server"
+  fireworks: 3              # at every online player, with the colors above; 0 for none
+  sound: "UI_TOAST_CHALLENGE_COMPLETE"

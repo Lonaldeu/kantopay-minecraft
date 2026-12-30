@@ -1,0 +1,121 @@
+# KantoPay Plugin Configuration
+#
+# Player/admin chat text lives in  messages.yml  (reloadable with /kantopay reload)
+# Shop MENUS are designed on the KantoPay website dashboard and fetched at runtime -
+# there is no local shop file. Open one in-game with /kantopay <menu-command>.
+# The command-denylist below ALSO applies to menu-button commands.
+
+# Your KantoPay API key (starts with kp_live_ or kp_test_).
+# Create one in the dashboard (each key is bound to one server). Keep it secret -
+# do not commit a real key to version control or ship it inside the jar.
+# Can also be supplied via the KANTOPAY_API_KEY environment variable (which wins).
+api-key: "kp_live_your_key_here"
+
+# Message sent to the buyer when their rewards are delivered.
+# Use {count} for the number of rewards delivered. Use & for color codes.
+# Set to "" to disable.
+reward-message: "&aYour purchase has been delivered! &7({count} rewards)"
+
+# Server-wide purchase announcement (social proof / FOMO). Off by default.
+# Fires once per buyer per delivery batch, only on REAL deliveries (never a false
+# "X bought Y"). {player} = buyer, {product} = product name(s) the API sent (falls
+# back to "something" if it didn't), {count} = items delivered.
+broadcast:
+  enabled: false
+  message: "&6{player} &ejust purchased &6{product}&e! &7Thanks for the support."
+  # Sound played to everyone online (Bukkit Sound name); "" to disable.
+  sound: "ENTITY_PLAYER_LEVELUP"
+
+# Log every poll/ack response to the console (useful for debugging).
+# Leave false in production: debug output includes buyer names and full
+# command streams, which is buyer PII in your server logs.
+debug: false
+
+# Safety denylist: deliveries whose command ROOT matches any entry are blocked
+# and reported as failed (never executed). This bounds the damage if your API
+# key is ever stolen or the API is compromised - a malicious delivery can't op
+# players or stop the server. Matching is by the first command word, with any
+# leading slashes and namespace ("minecraft:op") stripped, so "op", "/op" and
+# "minecraft:op" all match. "execute" is included to block the common wrapper
+# bypass ("execute as @a run op"). It is still a safety net, not a full sandbox:
+# it cannot see plugin aliases that ultimately call a denied command.
+# Defaults block only catastrophic server-control commands so legitimate rank
+# delivery (lp/pex/...) still works - add those here if your store never grants
+# them via commands. Set to [] to disable.
+command-denylist:
+  - op
+  - deop
+  - stop
+  - restart
+  - reload
+  - execute
+
+# PlaceholderAPI  (%kantopay_...%)  - full list in the README.
+#
+# Values are CACHED: the delivery poll refreshes them in the background, and the
+# placeholders themselves only read memory. That is deliberate - PlaceholderAPI
+# resolves on the main thread, and scoreboard plugins ask many times per second,
+# so a placeholder must never make an HTTP call.
+placeholders:
+  enabled: true
+  # How stale the cache may get before the next successful poll refreshes it.
+  # Stats change slowly and the API allows 120 requests/minute for EVERYTHING the
+  # plugin does, so keep this generous.
+  refresh-seconds: 300
+  # Shown while a value has not been fetched yet, and where there is no value.
+  loading: "..."
+  none: "-"
+  currency-prefix: ""
+  # Most players whose per-player record is refreshed per cycle (one request each,
+  # spread out). Beyond this, extra players keep whatever is already cached.
+  max-players: 100
+
+  # %kantopay_goal_*% - GET /server/goal
+  goal:
+    period: month          # day | week | month | year | all
+    target: 0              # 0 = no target set; progress/target/remaining show "-"
+    bar-length: 20
+    bar-char: "|"
+    # Defaults to bar-char, so color alone separates filled from empty. Set a different
+    # glyph (e.g. ".") if the bar is shown where color codes do not render.
+    bar-char-empty: "|"
+    bar-full-color: "&a"
+    bar-empty-color: "&7"
+
+  # %kantopay_top_<n>_*% - GET /server/top-customers
+  top:
+    metric: spent          # spent | orders
+    period: all
+    limit: 10
+
+  # %kantopay_recent_<n>_*% - GET /server/recent-payments
+  recent:
+    period: all
+    limit: 10
+
+# The audit trail: one appended record per delivery in plugins/<name>/, next to
+# pending-acks.json. The console log rotates daily and the in-game staff line scrolls
+# away; this file does not. Your KantoPay dashboard is still the record that settles a
+# dispute - this is the server's own copy of what it actually ran.
+#
+# The FILE EXTENSION picks the format:
+#   .log / .txt   pipe-separated text: time | status | player | product | price | id |
+#                 transaction | command | reason      (status: DELIVERED, FAILED,
+#                 TEST-delivered, TEST-FAILED, STAFF-TEST)
+#   .json         one JSON object per line - import into a spreadsheet or any database
+#   .db/.sqlite   a SQLite "deliveries" table, on servers whose software bundles a SQLite
+#                 driver (Bukkit/Spigot/Paper/Folia do; Velocity, Fabric, NeoForge and
+#                 Forge do not, and fall back to .log with a warning)
+#
+# Nothing here ever rotates or truncates the file: it only ever grows. A busy store adds
+# roughly one line per delivery, so archive it yourself if that ever matters.
+audit:
+  enabled: true
+  file: "audit.log"
+
+# The server's item catalog, built with /kantopay item import while holding an item.
+# Local file for now: the KantoPay API has no item endpoints yet, and this file is a JSON
+# array of exactly the objects it will accept, so nothing has to be re-entered later.
+# Bukkit/Spigot/Paper/Folia only - a proxy and the mod loaders have no chest-menu shop.
+items:
+  file: "items.json"

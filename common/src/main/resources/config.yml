@@ -1,0 +1,250 @@
+#  KantoPay - config.yml
+#
+#  START here (one-time pairing code - keeps your API key out of logs)
+#    1. Go to https://kantopay.com/dashboard/servers -> Add server -> copy the pairing code.
+#    2. Run /kp setup <code> in-game or from console.
+#    3. Run /kp status to confirm you are connected.
+#  Prefer pasting a raw key? Set api-key below instead, then run /kp reload.
+#
+#  Chat text is in messages.yml, celebrations in celebrations.yml, and menus on your dashboard.
+
+#  1. YOUR server'S KEY
+
+# It starts with kp_ (for example kp_live_...). One key per server.
+# Keep it secret: do not post it or share screenshots of this file.
+# (A hosting panel can set the KANTOPAY_API_KEY environment variable instead; that wins.)
+api-key: "kp_live_your_key_here"
+
+#  2. MESSAGE TO THE BUYER
+
+# Sent to the buyer when their purchase arrives. "" = send nothing.
+#   {product} = what they bought
+#   {count}   = how many commands ran for it (a rank with 3 commands counts 3)
+# Default: "&aYour {product} has been delivered! &7Thank you."
+reward-message: "&aYour {product} has been delivered! &7Thank you."
+
+# Show an in-hand QR Ph map when a player starts /buy or clicks a menu product (Java + Bedrock).
+# Turns into air automatically when they switch slots or the payment clears. Default: true
+qr-map: true
+
+# Instant push delivery: hold an open stream to KantoPay so paid orders wake this server right away
+# instead of waiting for the next poll. Falls back to normal polling automatically. Default: true
+sse-delivery: true
+
+# Tell returning players on join when one of their timed packages expires within 3 days, so they
+# can keep it with /renew. Default: true
+renew-reminders: true
+
+# Show a live Store Goal BossBar at the top of the screen for online players (MC 1.9+, Spigot/Paper/Folia).
+# Can also be toggled in-game via /kp goalbar or the /kp admin GUI. Default: false
+goal-bar: false
+
+# Command players type to open your store (without leading slash).
+#   "auto" = use the command set on your KantoPay Dashboard (default: buy)
+#   "none" = disable it (keep only /kpbuy and per-menu commands)
+# Change this (for example to "shop" or "store") if another plugin already uses /buy. Default: "auto"
+buy-command: "auto"
+
+# Optional extra command aliases that also open the store, e.g. ["store", "donate"]. Default: []
+buy-aliases: []
+
+#  3. PURCHASE ANNOUNCEMENTS
+
+# Tells the whole server when someone buys something. Only real purchases are
+# announced, never tests. Want titles and fireworks too? Use celebrations.yml instead:
+# while it is turned on it replaces this, so a sale is never announced twice.
+broadcast:
+  # true or false. Default: false (off)
+  enabled: false
+  # {player} = the buyer, {product} = what they bought,
+  # {count} = how many commands ran for it (a rank with 3 commands counts 3)
+  # Default: "&6{player} &ejust purchased &6{product}&e! &7Thanks for the support."
+  message: "&6{player} &ejust purchased &6{product}&e! &7Thanks for the support."
+  # The sound everyone hears. "" = no sound. Default: "ENTITY_PLAYER_LEVELUP"
+  sound: "ENTITY_PLAYER_LEVELUP"
+
+#  4. PROTECTION
+#  Every purchase runs a command on your server's console, for example
+#  "lp user Steve parent add vip". These lists decide which commands KantoPay may
+#  run. They make it much harder for a stolen key or a badly set up product to take
+#  over your server, but they cannot stop everything.
+#  A refused command is never run. For a purchase, your dashboard shows it as failed
+#  and staff and the console are told why; for a menu button, only the console is.
+#  KantoPay also always refuses a permission command that hands out a server-control
+#  permission directly, such as "*", luckperms.* or kantopay.admin (no setting).
+#  It cannot see what a rank or group contains. While LuckPerms commands are allowed,
+#  a changed product can still put someone in ANY group you have, including admin.
+#  command-allowlist below cannot stop this while lp is on it. So keep your KantoPay
+#  dashboard login safe, give admin groups only to your own staff, and read every
+#  "Server commands were changed" email from KantoPay right away.
+
+# Commands KantoPay will never run. Write only the first word of the command;
+# "op", "/op" and "minecraft:op" all count as op. Also applies to menu buttons.
+# New servers start with: op, deop, stop, restart, reload, execute, sudo, esudo.
+# execute, sudo and esudo are in that list because they can run any other command.
+# Upgraded from before 3.7.2? Your list was kept as it was: add sudo and esudo yourself.
+command-denylist:
+  - op
+  - deop
+  - stop
+  - restart
+  - reload
+  - rl
+  - execute
+  - sudo
+  - esudo
+  - asconsole
+  - runas
+  - function
+  - schedule
+  - setblock
+  - summon
+  - data
+  - datapack
+  - end
+  - shutdown
+  - fill
+  - plugman
+
+# Optional and stricter: the only commands KantoPay may run. Off while empty.
+# Example: if your products only use LuckPerms, /give and a crates plugin, write
+#   command-allowlist: [lp, give, crates]
+# and every other command is refused. It also covers menu buttons and the commands
+# that take a reward back after a refund, so include those too. For a start, run
+# /kantopay status while this is empty: it lists the commands KantoPay has run here
+# since 3.7.2. Products that have not sold since then, take-back commands that have
+# not run yet, and menu buttons nobody has clicked are missing from it. So check every
+# product's commands, removal commands and menu buttons on your dashboard before you
+# turn this on.
+# "give" also covers "minecraft:give". A command written with another plugin's name in
+# front, like "abc:give", must be listed that way.
+# KantoPay's own "kantopay item give" always works. Default: [] (off)
+command-allowlist: []
+
+# Check whether a delivery's command exists on this server before running it.
+# Set to false (or add the command root to command-allowlist above) if you use Skript,
+# MyCommand, CMI custom aliases, or other ServerCommandEvent commands not in CommandMap.
+# Default: true
+verify-commands: true
+
+# Permission groups that paid rewards / menu buttons must never assign (LuckPerms, PEX,
+# GroupManager, UltraPermissions). Removal commands stay allowed. Default: [] on upgraded
+# configs if omitted; new configs protect admin/owner/op/staff/console/operator.
+blocked-groups:
+  - admin
+  - owner
+  - op
+  - staff
+  - console
+  - operator
+
+#  5. BEDROCK PLAYERS (CROSSPLAY)
+#  Only matters if Bedrock players join through Geyser/Floodgate. Floodgate renames
+#  them: the gamertag "Cool Guy" joins as ".Cool_Guy". KantoPay tells your store each
+#  player's real in-game name, so a Bedrock buyer gets their reward without typing it.
+
+# auto = find Bedrock players (recommended)    off = do not look
+# Default: auto
+bedrock-detection: auto
+
+# The mark Floodgate puts in front of Bedrock names. Leave "" to read it from
+# Floodgate (whose own default is "."). Set it only when Floodgate runs on your proxy
+# and not on this server, e.g. floodgate-prefix: "."   Default: ""
+floodgate-prefix: ""
+
+# Show native Bedrock Forms (via Floodgate + Cumulus) instead of Java chest GUIs for Bedrock buyers. Default: true
+bedrock-forms: true
+
+#  6. PLACEHOLDERS  (for PlaceholderAPI / MiniPlaceholders)
+#  %kantopay_...% placeholders for scoreboards, holograms and tab lists: a donation goal,
+#  top buyers and recent purchases (MiniPlaceholders: <kantopay_goal:'progress'> style).
+#  Full list in the README.
+
+placeholders:
+  # true or false. Default: true
+  enabled: true
+  # How often the numbers update, in seconds. Keep it high. Default: 300 (5 minutes)
+  refresh-seconds: 300
+  # Shown before the first update, and where there is nothing to show. Defaults: "..." and "-"
+  loading: "..."
+  none: "-"
+  # Put in front of money amounts, e.g. "PHP ". Default: "" (nothing)
+  currency-prefix: ""
+  # How many players' own purchase totals are kept up to date. Default: 100
+  max-players: 100
+
+  # Donation goal: %kantopay_goal_...%. Also used by the goal celebration in
+  # celebrations.yml, with or without a placeholder plugin.
+  goal:
+    # day, week, month, year or all. Default: month
+    period: month
+    # The goal amount, e.g. 5000. 0 = no goal. Default: 0
+    target: 0
+    # The progress bar: its length, its character, and its colors.
+    # Defaults: 20, "|", "|", "&a", "&7"
+    bar-length: 20
+    bar-char: "|"
+    # The character for the empty part. Use another one (e.g. ".") where colors do not show.
+    bar-char-empty: "|"
+    bar-full-color: "&a"
+    bar-empty-color: "&7"
+
+  # Top buyers: %kantopay_top_<n>_...%
+  top:
+    # spent (most money) or orders (most purchases). Default: spent
+    metric: spent
+    # day, week, month, year or all. Default: all
+    period: all
+    # How many places to keep. Default: 10
+    limit: 10
+
+  # Recent purchases: %kantopay_recent_<n>_...%  (same settings as top). Defaults: all, 10
+  recent:
+    period: all
+    limit: 10
+
+#  7. RECORDS KEPT ON this server
+
+# Delivery log: one line for every delivery, kept in this plugin's folder. Handy when a
+# buyer says they got nothing. It is never trimmed, so archive it yourself now and then.
+# The end of the file name picks the format:
+#   .log or .txt     plain text you can read
+#   .json            one record per line, for spreadsheets
+#   .db or .sqlite   a database (Spigot, Paper and Folia; elsewhere it falls back to .log)
+audit:
+  # true or false. Default: true
+  enabled: true
+  # Default: "audit.log"
+  file: "audit.log"
+  # Rotate local text/json audit logs to .1 once they reach this size in MB (0 = never). Default: 10
+  max-mb: 10
+
+# Item catalog: items you saved with /kantopay item import while holding them.
+# Spigot, Paper and Folia only. Default: "items.json"
+items:
+  file: "items.json"
+
+# Entitlement replay ledger: opt-in record of permission/group/rank grants kept in
+# entitlement_ledger.json so staff can restore perks after a server wipe or season reset
+# using /kantopay replay <player|all> [dry-run]. Default: false
+track-entitlements: false
+
+# Extra command prefixes tracked as entitlements (optional "grant prefix|revoke prefix",
+# or just "grant prefix"). Default: []
+custom-entitlement-commands: []
+
+# Sales-optimization telemetry: session length, in-game shop funnel, delivery SLA, and 5-minute
+# server TPS/online snapshots. Never collects player IPs, chat, emails, phones, or credentials.
+# Set to false to opt out locally (or toggle it off anytime in your KantoPay dashboard).
+analytics:
+  # true or false. Default: true
+  enabled: true
+
+#  8. TROUBLESHOOTING
+
+# true = write every check with your store to the console. Turn it on only while
+# fixing a problem: the console then shows buyer names and their commands. Default: false
+debug: false
+
+# Leave this alone: lets KantoPay update this file's layout without losing your settings.
+config-version: 6

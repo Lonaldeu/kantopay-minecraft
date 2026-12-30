@@ -1,0 +1,91 @@
+# KantoPay - celebrations.yml
+# Optional purchase effects (announcement, title, fireworks, particles, sound, gg wave).
+# Set enabled: true and run /kantopay reload. Preview with /kantopay celebrate <player> [product].
+# Supports & codes, &#rrggbb, MiniMessage color/gradient/rainbow tags, and {player}/{product}/{count}.
+# Sounds accept Bukkit enum names (ENTITY_PLAYER_LEVELUP) or keys (minecraft:entity.player.levelup).
+
+# Default: false
+enabled: false
+
+# Message to the whole server
+# Replaces the config.yml broadcast while enabled. Set enabled: false to keep effects only.
+announcement:
+  enabled: true
+  lines:
+    - "<gradient:#ffaa00:#ff5555><bold>★ {player}</bold> just bought {product}!</gradient>"
+    - "&7Thank you for supporting the server."
+  # Everyone hears it. On a Velocity proxy, write a sound like BLOCK_AMETHYST_BLOCK_CHIME
+  # as its id instead (minecraft:block.amethyst_block.chime).
+  sound: "ENTITY_PLAYER_LEVELUP"
+
+#  Title on screen
+title:
+  enabled: true
+  to: buyer
+  title: "<rainbow>Thank you!</rainbow>"
+  subtitle: "&fEnjoy your {product}"
+  # In ticks: 20 ticks = 1 second.
+  fade-in: 10
+  stay: 60
+  fade-out: 20
+
+#  Fireworks
+fireworks:
+  enabled: true
+  to: buyer
+  # 1 to 10, for each player it goes to.
+  count: 3
+  # ball, large_ball, star, burst or creeper
+  shape: large_ball
+  colors: ["#ff5555", "#ffaa00", "#ffff55"]
+  trail: true
+  flicker: true
+
+#  Particles (off by default)
+particles:
+  enabled: false
+  to: buyer
+  # e.g. totem_of_undying, happy_villager, heart, end_rod, firework, note.
+  # A 1.8 server knows only the older ones (heart, happy_villager, note, flame,
+  # firework, cloud, crit, portal, witch, enchant).
+  type: totem_of_undying
+  count: 40
+
+#  Sound (off by default)
+sound:
+  enabled: false
+  to: buyer
+  name: "UI_TOAST_CHALLENGE_COMPLETE"
+
+#  gg wave
+# After a purchase is announced, players who type "gg" in chat get it lit up for a
+# while. Only a message that is just "gg" (or GGGG, or one of the words below) counts;
+# nothing else in chat is touched. On a Velocity proxy cheers are counted, not colored.
+gg-wave:
+  enabled: true
+  # How long the wave lasts, in seconds.
+  seconds: 20
+  words: ["gg", "ggs", "ggwp", "gg wp", "good game"]
+  # rainbow, gradient or solid
+  style: rainbow
+  # The two ends of a gradient, or the solid color (the first one).
+  colors: ["#ff55ff", "#55ffff"]
+  # Sent when the wave ends, if anyone cheered. {count} = how many did. "" = nothing.
+  summary: "&d{count} player(s) cheered for {player}!"
+
+#  Server goal reached (off by default)
+# Celebrates the donation goal set in config.yml (placeholders, goal) each time it
+# reaches 100%. Needs a goal target above 0. A goal reached while the server was off
+# is not celebrated late. {period} = the goal's period.
+goal:
+  enabled: false
+  lines:
+    - "<gradient:#55ff55:#55ffff><bold>Server goal reached!</bold></gradient> &7Thank you, everyone."
+  title: "<gradient:#55ff55:#55ffff>Goal reached!</gradient>"
+  subtitle: "&fThank you for supporting the server"
+  # Fireworks at every online player, in the fireworks colors. 0 = none.
+  fireworks: 3
+  sound: "UI_TOAST_CHALLENGE_COMPLETE"
+
+# Leave this alone: lets KantoPay update this file's layout without losing your settings.
+config-version: 2

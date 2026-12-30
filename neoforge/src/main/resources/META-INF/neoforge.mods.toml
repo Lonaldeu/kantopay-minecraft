@@ -1,0 +1,24 @@
+modLoader="javafml"
+loaderVersion="[1,)"
+license="All Rights Reserved"
+
+[[mods]]
+modId="kantopay"
+version="3.13.0"
+displayName="KantoPay"
+authors="lonaldeo"
+description='''KantoPay store deliveries, chest-menu shop, QR Ph checkout, status and redeliver on a NeoForge server.'''
+
+[[dependencies.kantopay]]
+modId="neoforge"
+type="required"
+versionRange="@NEO@"
+ordering="NONE"
+side="SERVER"
+
+[[dependencies.kantopay]]
+modId="minecraft"
+type="required"
+versionRange="@MC@"
+ordering="NONE"
+side="SERVER"

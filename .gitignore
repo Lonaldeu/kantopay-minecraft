@@ -1,0 +1,29 @@
+# Ignore Gradle project-specific cache directory
+.gradle
+
+# Ignore Gradle build output directory
+build
+
+# Local secrets (API keys) - never commit
+.env
+
+# Eclipse/VS Code compile output - a second copy of each module's build/
+spigot/bin
+fabric/bin
+neoforge/bin
+forge/bin
+mod-common/bin
+# mod loaders create these for dev runs; never part of the product
+fabric/run
+neoforge/run
+forge/run
+velocity/bin
+common/bin
+# Local IDE configs
+.vscode
+
+# plugins/KantoPay/config.yml holds a real API key at runtime.
+data/
+
+# Any plugin config anywhere: the api-key line is filled in on first run.
+**/plugins/*/config.yml
