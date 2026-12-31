@@ -113,6 +113,9 @@ public final class CommandHelp {
         lines.add("&f/kp lookup <player> &7- Check a player's purchases");
         lines.add("&f/kp sendlink <player> <product> &7- Send a checkout link");
         lines.add("&f/kp menus &7- List synced store menus");
+        lines.add("&f/kp products &7- List synced store products");
+        lines.add("&f/kp goals &7- View community store goals");
+        lines.add("&f/kp goalbar [on|off] &7- Toggle the goal boss bar");
         if (canManageItems) {
             lines.add("&f/kp item &7- Save and deliver custom items");
         }
@@ -193,10 +196,11 @@ public final class CommandHelp {
 
     public static List<String> adminFirstArgs(boolean isAdmin, boolean isItemStaff) {
         if (!isAdmin && !isItemStaff) return Collections.emptyList();
-        if (!isAdmin) return Arrays.asList("help", "item");
+        if (!isAdmin) return Arrays.asList("help", "gui", "item");
         List<String> out = new ArrayList<>(Arrays.asList(
                 "help", "gui", "status", "setup", "reload", "doctor",
                 "lookup", "sendlink", "replay", "redeliver", "menus",
+                "products", "goals", "goalbar",
                 "test-delivery", "celebrate", "lock-commands"
         ));
         if (isItemStaff) out.add("item");

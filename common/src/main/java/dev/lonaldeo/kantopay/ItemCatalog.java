@@ -44,6 +44,7 @@ public final class ItemCatalog {
     static final int MAX_REMOTE_DATA_BYTES = 65536;
 
     private final KantoPayCore core;
+    private final Object ioLock = new Object();
     private final Map<String, ItemDefinition> items = new LinkedHashMap<>();
     private File file;
 
@@ -85,26 +86,49 @@ public final class ItemCatalog {
     }
 
     private void save() {
-        if (file == null) return;
-        JsonArray arr = new JsonArray();
-        for (ItemDefinition d : items.values()) arr.add(d.toJson());
-        try {
-            File dir = file.getParentFile();
-            if (dir != null && !dir.exists()) dir.mkdirs();
-            File tmp = new File(file.getAbsolutePath() + ".tmp");
-            try (Writer w = new OutputStreamWriter(new FileOutputStream(tmp), StandardCharsets.UTF_8)) {
-                w.write(core.gson().toJson(arr));
-            }
+        final File target;
+        final String json;
+        synchronized (this) {
+            if (file == null) return;
+            target = file;
+            JsonArray arr = new JsonArray();
+            for (ItemDefinition d : items.values()) arr.add(d.toJson());
+            json = core.gson().toJson(arr);
+        }
+        if (core.platform.isEnabled()) {
+            core.platform.async(() -> writeSnapshot(target, json));
+        } else {
+            writeSnapshot(target, json);
+        }
+    }
+
+    private void writeSnapshot(File target, String json) {
+        synchronized (ioLock) {
+            File tmp = null;
             try {
-                java.nio.file.Files.move(tmp.toPath(), file.toPath(),
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-                java.nio.file.Files.move(tmp.toPath(), file.toPath(),
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                File dir = target.getParentFile();
+                if (dir != null && !dir.exists()) dir.mkdirs();
+                tmp = new File(target.getAbsolutePath() + ".tmp");
+                try (Writer w = new OutputStreamWriter(new FileOutputStream(tmp), StandardCharsets.UTF_8)) {
+                    w.write(json);
+                }
+                try {
+                    java.nio.file.Files.move(tmp.toPath(), target.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                    java.nio.file.Files.move(tmp.toPath(), target.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+            } catch (Exception ex) {
+                if (tmp != null) {
+                    try {
+                        java.nio.file.Files.deleteIfExists(tmp.toPath());
+                    } catch (Exception ignored) {
+                    }
+                }
+                core.log().severe("Could not save the item catalog: " + ex);
             }
-        } catch (Exception ex) {
-            core.log().severe("Could not save the item catalog: " + ex);
         }
     }
 
@@ -291,6 +315,8 @@ public final class ItemCatalog {
             if (arr == null) return null;
             int added = 0;
             int updated = 0;
+            final File target;
+            final String jsonToSave;
             synchronized (this) {
                 for (JsonElement el : arr) {
                     if (el == null || !el.isJsonObject()) continue;
@@ -306,7 +332,18 @@ public final class ItemCatalog {
                         updated++;
                     }
                 }
-                if (added > 0 || updated > 0) save();
+                if ((added > 0 || updated > 0) && file != null) {
+                    target = file;
+                    JsonArray out = new JsonArray();
+                    for (ItemDefinition d : items.values()) out.add(d.toJson());
+                    jsonToSave = core.gson().toJson(out);
+                } else {
+                    target = null;
+                    jsonToSave = null;
+                }
+            }
+            if (target != null && jsonToSave != null) {
+                writeSnapshot(target, jsonToSave);
             }
             return new int[]{added, updated};
         } catch (Exception e) {

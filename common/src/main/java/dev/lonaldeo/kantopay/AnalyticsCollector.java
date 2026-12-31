@@ -74,15 +74,20 @@ public final class AnalyticsCollector {
         }
     }
 
+    private final java.util.concurrent.atomic.AtomicInteger epoch = new java.util.concurrent.atomic.AtomicInteger(0);
+
     public void start() {
         if (core == null || core.platform == null || !core.platform.isEnabled()) return;
+        stop();
         backoffUntilMs = 0L;
         running = true;
-        scheduleFlush();
-        scheduleSnapshot();
+        int myEpoch = epoch.get();
+        scheduleFlush(myEpoch);
+        scheduleSnapshot(myEpoch);
     }
 
     public void stop() {
+        epoch.incrementAndGet();
         running = false;
         Platform.Task ft = flushTask;
         flushTask = null;
@@ -255,27 +260,29 @@ public final class AnalyticsCollector {
 
     // Flushing & scheduling
 
-    private void scheduleFlush() {
-        if (!running || core == null || core.platform == null || !core.platform.isEnabled()) return;
+    private void scheduleFlush(int myEpoch) {
+        if (!running || myEpoch != epoch.get() || core == null || core.platform == null || !core.platform.isEnabled()) return;
         flushTask = core.platform.asyncLater(() -> {
+            if (!running || myEpoch != epoch.get() || !core.platform.isEnabled()) return;
             try {
                 flush();
             } catch (Throwable ignored) {
             }
-            scheduleFlush();
+            scheduleFlush(myEpoch);
         }, FLUSH_TICKS);
     }
 
-    private void scheduleSnapshot() {
-        if (!running || core == null || core.platform == null || !core.platform.isEnabled()) return;
+    private void scheduleSnapshot(int myEpoch) {
+        if (!running || myEpoch != epoch.get() || core == null || core.platform == null || !core.platform.isEnabled()) return;
         snapshotTask = core.platform.asyncLater(() -> {
-            if (running && isEnabled() && core.platform.isEnabled()) {
+            if (!running || myEpoch != epoch.get() || !core.platform.isEnabled()) return;
+            if (isEnabled()) {
                 try {
                     core.platform.sync(this::recordServerSnapshot);
                 } catch (Throwable ignored) {
                 }
             }
-            scheduleSnapshot();
+            scheduleSnapshot(myEpoch);
         }, SNAPSHOT_TICKS);
     }
 
@@ -336,9 +343,16 @@ public final class AnalyticsCollector {
             }
             backoffUntilMs = 0L;
             // Honor server-side opt-out signal immediately.
-            if (res.body != null && res.body.contains("\"analytics_enabled\":false")) {
-                setRemoteEnabled(false);
-                return;
+            if (res.body != null && res.body.trim().startsWith("{")) {
+                try {
+                    JsonObject obj = core != null ? core.gson().fromJson(res.body, JsonObject.class)
+                            : new com.google.gson.Gson().fromJson(res.body, JsonObject.class);
+                    if (obj != null && !KantoPayApi.optBool(obj, "analytics_enabled", true)) {
+                        setRemoteEnabled(false);
+                        return;
+                    }
+                } catch (Exception ignored) {
+                }
             }
         }
     }

@@ -1,5 +1,5 @@
 name: KantoPay
-version: 3.13.0
+version: 3.14.0
 main: dev.lonaldeo.kantopay.KantoPayPlugin
 # Supports 1.8 through latest
 api-version: "1.13"
@@ -15,7 +15,6 @@ commands:
   kpbuy:
     description: Open the store, a specific menu, or start a purchase and get a checkout link + QR map
     usage: /kpbuy [help|menu|product...|products|cart|gift|top|renew|link|goals|purchases|claim|code|giftcard]
-    permission: kantopay.buy
   cart:
     description: Open or manage your multi-item shopping cart
     usage: /cart [checkout|clear|remove <n>|add <product...>]
@@ -31,11 +30,9 @@ commands:
   purchases:
     description: View a player's purchases and delivery status
     usage: /purchases [player]
-    permission: kantopay.purchases
   redeliver:
     description: Re-check and deliver any pending purchases now
     usage: /redeliver [player]
-    permission: kantopay.redeliver
 permissions:
   kantopay.default:
     description: Default player access to KantoPay store commands (negate to disable all player commands, or negate individual child nodes)

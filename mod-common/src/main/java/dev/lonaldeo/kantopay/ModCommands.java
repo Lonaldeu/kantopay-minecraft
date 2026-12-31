@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Brigadier command registrations shared across Fabric, NeoForge and Forge:
@@ -64,7 +65,7 @@ final class ModCommands {
         final KantoPayCore core = platform.core;
 
         LiteralArgumentBuilder<CommandSourceStack> root = Commands.literal("kantopay")
-                .requires(ModPerms.gamemasters())
+                .requires(ModPerms.node("kantopay.admin", false))
                 .executes(ctx -> sendAdminHelp(ctx.getSource(), platform))
                 .then(Commands.literal("help")
                         .executes(ctx -> sendAdminHelp(ctx.getSource(), platform))
@@ -90,7 +91,7 @@ final class ModCommands {
                                     return 1;
                                 })))
                 .then(Commands.literal("reload")
-                        .requires(ModPerms.gamemasters())
+                        .requires(ModPerms.node("kantopay.admin", false))
                         .executes(ctx -> {
                             final CommandSourceStack src = ctx.getSource();
                             core.reloadConfigOnly(line -> reply(src, line));
@@ -110,7 +111,7 @@ final class ModCommands {
                                     return 1;
                                 })))
                 .then(Commands.literal("doctor")
-                        .requires(ModPerms.gamemasters())
+                        .requires(ModPerms.node("kantopay.admin", false))
                         .executes(ctx -> {
                             final CommandSourceStack src = ctx.getSource();
                             reply(src, core.text("doctor-running", "&7Running KantoPay self-diagnostics..."));
@@ -120,7 +121,7 @@ final class ModCommands {
                             return 1;
                         }))
                 .then(Commands.literal("setup")
-                        .requires(ModPerms.gamemasters())
+                        .requires(ModPerms.node("kantopay.admin", false))
                         .executes(ctx -> {
                             reply(ctx.getSource(), core.text("setup-usage",
                                     "&cUsage: /kp setup <code> &7(get a one-time code at kantopay.com/dashboard/servers)"));
@@ -134,7 +135,7 @@ final class ModCommands {
                                     return 1;
                                 })))
                 .then(Commands.literal("lock-commands")
-                        .requires(ModPerms.gamemasters())
+                        .requires(ModPerms.node("kantopay.admin", false))
                         .executes(ctx -> {
                             final CommandSourceStack src = ctx.getSource();
                             core.lockCommands("", msg -> reply(src, msg));
@@ -148,7 +149,7 @@ final class ModCommands {
                                     return 1;
                                 })))
                 .then(Commands.literal("test-delivery")
-                        .requires(ModPerms.gamemasters())
+                        .requires(ModPerms.node("kantopay.admin", false))
                         .executes(ctx -> {
                             reply(ctx.getSource(), core.text("testdelivery-usage", "&cUsage: /kantopay test-delivery <player> <command...>"));
                             reply(ctx.getSource(), core.text("testdelivery-hint",
@@ -164,13 +165,13 @@ final class ModCommands {
                                             return 1;
                                         }))))
                 .then(Commands.literal("menus")
-                        .requires(ModPerms.gamemasters())
+                        .requires(ModPerms.node("kantopay.admin", false))
                         .executes(ctx -> {
                             platform.shop.listMenus(ctx.getSource());
                             return 1;
                         }))
                 .then(Commands.literal("sendlink")
-                        .requires(ModPerms.gamemasters())
+                        .requires(ModPerms.node("kantopay.admin", false))
                         .executes(ctx -> {
                             reply(ctx.getSource(), core.text("sendlink-usage", "&cUsage: /kantopay sendlink <player> <product...>"));
                             reply(ctx.getSource(), core.text("sendlink-hint",
@@ -179,7 +180,7 @@ final class ModCommands {
                         })
                         .then(Commands.argument("player", StringArgumentType.word())
                                 .then(Commands.argument("product", StringArgumentType.greedyString())
-                                        .suggests((ctx, sb) -> suggestProducts(platform, sb, false))
+                                        .suggests((ctx, sb) -> suggestProducts(ctx.getSource(), platform, sb, false))
                                         .executes(ctx -> {
                                             CommandSourceStack src = ctx.getSource();
                                             String targetName = StringArgumentType.getString(ctx, "player");
@@ -207,7 +208,7 @@ final class ModCommands {
                                     return 1;
                                 })))
                 .then(Commands.literal("celebrate")
-                        .requires(ModPerms.gamemasters())
+                        .requires(ModPerms.node("kantopay.admin", false))
                         .executes(ctx -> {
                             reply(ctx.getSource(), core.text("celebrate-usage", "&cUsage: /kantopay celebrate <player> [product...]"));
                             return 1;
@@ -227,7 +228,7 @@ final class ModCommands {
                             return 1;
                         }))
                 .then(Commands.literal("lookup")
-                        .requires(ModPerms.gamemasters())
+                        .requires(ModPerms.node("kantopay.admin", false))
                         .executes(ctx -> {
                             reply(ctx.getSource(), core.text("lookup-usage", "&cUsage: /kantopay lookup <player>"));
                             return 1;
@@ -240,7 +241,7 @@ final class ModCommands {
                                     return 1;
                                 })))
                 .then(Commands.literal("replay")
-                        .requires(ModPerms.gamemasters())
+                        .requires(ModPerms.node("kantopay.admin", false))
                         .executes(ctx -> {
                             reply(ctx.getSource(), core.text("replay-usage", "&cUsage: /kantopay replay <player|all> [dry-run]"));
                             return 1;
@@ -266,7 +267,7 @@ final class ModCommands {
 
         LiteralCommandNode<CommandSourceStack> kpNode = dispatcher.register(root);
         dispatcher.register(Commands.literal("kp")
-                .requires(ModPerms.gamemasters())
+                .requires(ModPerms.node("kantopay.admin", false))
                 .executes(kpNode.getCommand())
                 .redirect(kpNode));
 
@@ -279,7 +280,13 @@ final class ModCommands {
 
         if (dispatcher.getRoot().getChild("purchases") == null) {
             dispatcher.register(Commands.literal("purchases")
+                    .requires(src -> ModPerms.has(src, "kantopay.purchases", true)
+                            || ModPerms.has(src, "kantopay.purchases.others", false))
                     .executes(ctx -> {
+                        if (!ModPerms.has(ctx.getSource(), "kantopay.purchases", true)) {
+                            reply(ctx.getSource(), core.text("no-permission", "&cYou don't have permission."));
+                            return 1;
+                        }
                         ServerPlayer p = playerOrNull(ctx.getSource());
                         if (p == null) {
                             reply(ctx.getSource(), core.text("purchases-usage", "&cUsage: /purchases <player>"));
@@ -291,7 +298,7 @@ final class ModCommands {
                         return 1;
                     })
                     .then(Commands.argument("player", StringArgumentType.word())
-                            .requires(ModPerms.gamemasters())
+                            .requires(ModPerms.node("kantopay.purchases.others", false))
                             .executes(ctx -> {
                                 reply(ctx.getSource(), core.text("purchases-looking", "&7Looking up purchases..."));
                                 platform.shop.showPurchases(ctx.getSource(), StringArgumentType.getString(ctx, "player"));
@@ -301,7 +308,13 @@ final class ModCommands {
 
         if (dispatcher.getRoot().getChild("redeliver") == null) {
             dispatcher.register(Commands.literal("redeliver")
+                    .requires(src -> ModPerms.has(src, "kantopay.redeliver", true)
+                            || ModPerms.has(src, "kantopay.redeliver.others", false))
                     .executes(ctx -> {
+                        if (!ModPerms.has(ctx.getSource(), "kantopay.redeliver", true)) {
+                            reply(ctx.getSource(), core.text("no-permission", "&cYou don't have permission."));
+                            return 1;
+                        }
                         ServerPlayer p = playerOrNull(ctx.getSource());
                         if (p == null) {
                             reply(ctx.getSource(), core.text("redeliver-usage", "&cUsage: /redeliver <player>"));
@@ -311,7 +324,7 @@ final class ModCommands {
                         return 1;
                     })
                     .then(Commands.argument("player", StringArgumentType.word())
-                            .requires(ModPerms.gamemasters())
+                            .requires(ModPerms.node("kantopay.redeliver.others", false))
                             .executes(ctx -> {
                                 platform.shop.redeliver(ctx.getSource(), StringArgumentType.getString(ctx, "player"));
                                 return 1;
@@ -320,12 +333,13 @@ final class ModCommands {
 
         if (dispatcher.getRoot().getChild("renew") == null) {
             dispatcher.register(Commands.literal("renew")
+                    .requires(ModPerms.playerNode("kantopay.renew"))
                     .executes(ctx -> {
                         platform.shop.renew(ctx.getSource(), playerOrNull(ctx.getSource()), null);
                         return 1;
                     })
                     .then(Commands.argument("product", StringArgumentType.greedyString())
-                            .suggests((ctx, sb) -> suggestProducts(platform, sb, false))
+                            .suggests((ctx, sb) -> suggestProducts(ctx.getSource(), platform, sb, false))
                             .executes(ctx -> {
                                 platform.shop.renew(ctx.getSource(), playerOrNull(ctx.getSource()),
                                         StringArgumentType.getString(ctx, "product"));
@@ -335,6 +349,7 @@ final class ModCommands {
 
         if (dispatcher.getRoot().getChild("gift") == null) {
             dispatcher.register(Commands.literal("gift")
+                    .requires(ModPerms.playerNode("kantopay.gift"))
                     .executes(ctx -> {
                         reply(ctx.getSource(), core.text("gift-usage", "&cUsage: /buy gift <player> <product...>")
                                 .replace("/buy", core.shop.displayBuyCommand()));
@@ -347,7 +362,7 @@ final class ModCommands {
                                 return 1;
                             })
                             .then(Commands.argument("product", StringArgumentType.greedyString())
-                                    .suggests((ctx, sb) -> suggestProducts(platform, sb, false))
+                                    .suggests((ctx, sb) -> suggestProducts(ctx.getSource(), platform, sb, false))
                                     .executes(ctx -> {
                                         ServerPlayer p = playerOrNull(ctx.getSource());
                                         if (p == null) {
@@ -381,13 +396,21 @@ final class ModCommands {
         Set<String> ours;
         Set<String> oursBuy;
         synchronized (DYNAMIC_BY_DISPATCHER) {
-            ours = DYNAMIC_BY_DISPATCHER.computeIfAbsent(dispatcher, d -> new HashSet<>());
-            oursBuy = DYNAMIC_BUY_BY_DISPATCHER.computeIfAbsent(dispatcher, d -> new HashSet<>());
+            ours = DYNAMIC_BY_DISPATCHER.computeIfAbsent(dispatcher, d -> ConcurrentHashMap.newKeySet());
+            oursBuy = DYNAMIC_BUY_BY_DISPATCHER.computeIfAbsent(dispatcher, d -> ConcurrentHashMap.newKeySet());
         }
-        boolean connected = platform.core.isConnected();
+        // Register at startup whenever an API key is configured so MC 26.4+ (frozen tree)
+        // still gets /buy, aliases, and cached top_command menus before handshake completes.
+        boolean ready = platform.core.isConnected() || platform.core.api.hasKey();
         Set<String> desiredBuy = new LinkedHashSet<>();
-        if (connected) {
+        if (ready) {
             String primaryBuy = platform.core.shop.activeBuyCommand();
+            if (primaryBuy == null) {
+                String local = platform.core.config().getString("buy-command", "auto");
+                if (local == null || local.trim().isEmpty() || "auto".equalsIgnoreCase(local.trim())) {
+                    primaryBuy = "buy";
+                }
+            }
             if (primaryBuy != null && !RESERVED.contains(primaryBuy)) {
                 desiredBuy.add(primaryBuy);
             }
@@ -415,7 +438,7 @@ final class ModCommands {
         }
 
         Set<String> desiredMenus = new LinkedHashSet<>();
-        if (connected && menus != null) {
+        if (ready && menus != null) {
             for (ShopData.Menu m : menus) {
                 if (!m.topCommand || m.command == null) continue;
                 String cmd = m.command.trim().toLowerCase(Locale.ROOT);
@@ -436,6 +459,7 @@ final class ModCommands {
         for (final String cmd : desiredMenus) {
             if (ours.contains(cmd) || dispatcher.getRoot().getChild(cmd) != null) continue;
             dispatcher.register(Commands.literal(cmd)
+                    .requires(ModPerms.playerNode("kantopay.buy"))
                     .executes(ctx -> openDynamicMenu(ctx.getSource(), platform, cmd)));
             ours.add(cmd);
             changed = true;
@@ -462,6 +486,7 @@ final class ModCommands {
     private static LiteralArgumentBuilder<CommandSourceStack> buyBuilder(ServerPlatform platform, String literal) {
         final String slash = "/" + literal;
         return Commands.literal(literal)
+                .requires(ModPerms.playerNode("kantopay.buy"))
                 .executes(ctx -> {
                     ServerPlayer p = playerOrNull(ctx.getSource());
                     if (p == null) {
@@ -476,7 +501,7 @@ final class ModCommands {
                     return 1;
                 })
                 .then(Commands.argument("query", StringArgumentType.greedyString())
-                        .suggests((ctx, sb) -> suggestProducts(platform, sb, true))
+                        .suggests((ctx, sb) -> suggestProducts(ctx.getSource(), platform, sb, true))
                         .executes(ctx -> {
                             ServerPlayer p = playerOrNull(ctx.getSource());
                             if (p == null) {
@@ -510,8 +535,17 @@ final class ModCommands {
                                     && platform.shop.exactProduct(q) == null
                                     && platform.core.shop.findByCommand(first) == null) {
                                 if (sub.equals("help") || sub.equals("?")) {
-                                    for (String line : CommandHelp.playerBuyHelp(slash, true, true, true)) {
-                                        reply(ctx.getSource(), line);
+                                    CommandSourceStack src = ctx.getSource();
+                                    for (String line : CommandHelp.playerBuyHelp(slash,
+                                            ModPerms.has(src, "kantopay.cart", true),
+                                            ModPerms.has(src, "kantopay.renew", true),
+                                            ModPerms.has(src, "kantopay.gift", true),
+                                            ModPerms.has(src, "kantopay.link", true),
+                                            ModPerms.has(src, "kantopay.goals", true),
+                                            false,
+                                            ModPerms.has(src, "kantopay.purchases", true),
+                                            ModPerms.has(src, "kantopay.redeliver", true))) {
+                                        reply(src, line);
                                     }
                                     return 1;
                                 }
@@ -529,10 +563,18 @@ final class ModCommands {
                                     return openNamedMenuOrWarn(ctx.getSource(), platform, rest);
                                 }
                                 if (sub.equals("link")) {
+                                    if (!ModPerms.has(ctx.getSource(), "kantopay.link", true)) {
+                                        reply(ctx.getSource(), platform.core.text("no-permission", "&cYou don't have permission."));
+                                        return 1;
+                                    }
                                     platform.shop.linkDiscord(ctx.getSource(), p);
                                     return 1;
                                 }
                                 if (sub.equals("goals")) {
+                                    if (!ModPerms.has(ctx.getSource(), "kantopay.goals", true)) {
+                                        reply(ctx.getSource(), platform.core.text("no-permission", "&cYou don't have permission."));
+                                        return 1;
+                                    }
                                     if (!platform.shop.checkActionCooldown(ctx.getSource(), p.getScoreboardName())) {
                                         return 1;
                                     }
@@ -542,6 +584,10 @@ final class ModCommands {
                                     return 1;
                                 }
                                 if (sub.equals("purchases")) {
+                                    if (!ModPerms.has(ctx.getSource(), "kantopay.purchases", true)) {
+                                        reply(ctx.getSource(), platform.core.text("no-permission", "&cYou don't have permission."));
+                                        return 1;
+                                    }
                                     if (!platform.shop.checkActionCooldown(ctx.getSource(), p.getScoreboardName())) {
                                         return 1;
                                     }
@@ -550,14 +596,26 @@ final class ModCommands {
                                     return 1;
                                 }
                                 if (sub.equals("claim") || sub.equals("redeliver")) {
+                                    if (!ModPerms.has(ctx.getSource(), "kantopay.redeliver", true)) {
+                                        reply(ctx.getSource(), platform.core.text("no-permission", "&cYou don't have permission."));
+                                        return 1;
+                                    }
                                     platform.shop.redeliver(ctx.getSource(), p.getScoreboardName());
                                     return 1;
                                 }
                                 if (sub.equals("cart")) {
+                                    if (!ModPerms.has(ctx.getSource(), "kantopay.cart", true)) {
+                                        reply(ctx.getSource(), platform.core.text("no-permission", "&cYou don't have permission."));
+                                        return 1;
+                                    }
                                     handleCartText(ctx.getSource(), platform, p, rest);
                                     return 1;
                                 }
                                 if (sub.equals("renew")) {
+                                    if (!ModPerms.has(ctx.getSource(), "kantopay.renew", true)) {
+                                        reply(ctx.getSource(), platform.core.text("no-permission", "&cYou don't have permission."));
+                                        return 1;
+                                    }
                                     platform.shop.renew(ctx.getSource(), p, rest.isEmpty() ? null : rest);
                                     return 1;
                                 }
@@ -593,6 +651,10 @@ final class ModCommands {
                                         String msg = ok != null ? ok : err;
                                         if (msg != null && !msg.isEmpty()) live.sendSystemMessage(ModText.legacy(Chat.color(msg)));
                                     });
+                                    return 1;
+                                }
+                                if (!ModPerms.has(ctx.getSource(), "kantopay.gift", true)) {
+                                    reply(ctx.getSource(), platform.core.text("no-permission", "&cYou don't have permission."));
                                     return 1;
                                 }
                                 String[] giftParts = rest.split("\\s+", 2);
@@ -642,7 +704,7 @@ final class ModCommands {
                 || "doctor".equals(lower) || "setup".equals(lower)
                 || "lock-commands".equals(lower) || "test-delivery".equals(lower)
                 || "lookup".equals(lower) || "replay".equals(lower))
-                && !ModPerms.gamemasters().test(src)) {
+                && !ModPerms.has(src, "kantopay.admin", false)) {
             reply(src, core.text("no-permission", "&cYou don't have permission."));
             return 1;
         }
@@ -672,10 +734,19 @@ final class ModCommands {
     }
 
     private static CompletableFuture<com.mojang.brigadier.suggestion.Suggestions> suggestProducts(
-            ServerPlatform platform, SuggestionsBuilder sb, boolean includeMenus) {
+            CommandSourceStack src, ServerPlatform platform, SuggestionsBuilder sb, boolean includeMenus) {
         List<String> opts = new ArrayList<>();
         if (includeMenus) {
-            opts.addAll(CommandHelp.buyFirstArgs(true, true, true, true));
+            opts.addAll(CommandHelp.buyFirstArgs(
+                    ModPerms.has(src, "kantopay.buy", true),
+                    ModPerms.has(src, "kantopay.cart", true),
+                    ModPerms.has(src, "kantopay.renew", true),
+                    ModPerms.has(src, "kantopay.gift", true),
+                    ModPerms.has(src, "kantopay.link", true),
+                    ModPerms.has(src, "kantopay.goals", true),
+                    false,
+                    ModPerms.has(src, "kantopay.purchases", true),
+                    ModPerms.has(src, "kantopay.redeliver", true)));
             for (ShopData.Menu m : platform.core.shop.menus()) {
                 if (m.command != null && !m.command.isEmpty()) opts.add(m.command);
             }
@@ -717,6 +788,7 @@ final class ModCommands {
     private static LiteralArgumentBuilder<CommandSourceStack> cartBuilder(ServerPlatform platform, String literal) {
         KantoPayCore core = platform.core;
         return Commands.literal(literal)
+                .requires(ModPerms.playerNode("kantopay.cart"))
                 .executes(ctx -> {
                     ServerPlayer p = playerOrNull(ctx.getSource());
                     if (p == null) {
@@ -762,7 +834,7 @@ final class ModCommands {
                                 })))
                 .then(Commands.literal("add")
                         .then(Commands.argument("product", StringArgumentType.greedyString())
-                                .suggests((ctx, sb) -> suggestProducts(platform, sb, false))
+                                .suggests((ctx, sb) -> suggestProducts(ctx.getSource(), platform, sb, false))
                                 .executes(ctx -> {
                                     ServerPlayer p = playerOrNull(ctx.getSource());
                                     if (p == null) {
@@ -822,7 +894,7 @@ final class ModCommands {
     }
 
     private static int status(CommandSourceStack src, KantoPayCore core) {
-        boolean includeSensitive = ModPerms.gamemasters().test(src);
+        boolean includeSensitive = ModPerms.has(src, "kantopay.admin", false);
         for (String line : core.statusLines("mod", includeSensitive)) reply(src, line);
         return 1;
     }

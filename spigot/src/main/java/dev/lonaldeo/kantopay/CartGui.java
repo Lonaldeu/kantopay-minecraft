@@ -118,7 +118,7 @@ final class CartGui implements KantoPayGui {
         boolean hasGiftTarget = sess != null && sess.giftRecipient != null && !sess.giftRecipient.isEmpty();
 
         if (items.isEmpty()) {
-            inv.setItem(4, KantoPayGui.styled(new ItemStack(Material.GLASS_PANE),
+            inv.setItem(4, KantoPayGui.styled(MenuGui.baseItem("GLASS_PANE", Material.PAPER),
                     plugin.text("cart-empty", "&7Your cart is empty.")));
         } else {
             inv.setItem(clearSlot, KantoPayGui.styled(new ItemStack(Material.BARRIER),

@@ -40,9 +40,17 @@ final class KantoPayCommands {
         actionCooldown.remove(key);
     }
 
+    void clearCooldowns() {
+        redeliverCooldown.clear();
+        actionCooldown.clear();
+    }
+
     private boolean checkActionCooldown(CommandSender sender, String playerName) {
         if (!(sender instanceof Player) || playerName == null) return true;
         long now = System.currentTimeMillis();
+        if (actionCooldown.size() > 256) {
+            actionCooldown.entrySet().removeIf(e -> now - e.getValue() > ACTION_COOLDOWN_MS);
+        }
         String key = playerName.toLowerCase(Locale.ROOT);
         Long last = actionCooldown.get(key);
         if (last != null && now - last < ACTION_COOLDOWN_MS) {
@@ -153,6 +161,11 @@ final class KantoPayCommands {
             return true;
         }
         if (!sender.hasPermission("kantopay.buy")) {
+            if (args.length >= 1 && "input".equalsIgnoreCase(args[0])
+                    && plugin.core.inputFlow.hasActive(sender.getName())) {
+                plugin.shop.handleInputReply((Player) sender, args.length > 1 ? join(args, 1) : "");
+                return true;
+            }
             plugin.send(sender, "no-permission", "&cYou don't have permission.");
             return true;
         }
@@ -752,8 +765,10 @@ final class KantoPayCommands {
             return none;
         }
         if (name.equals("purchases") || name.equals("redeliver")) {
-            if (!sender.hasPermission("kantopay." + name)) return none;
-            return args.length == 1 && sender.hasPermission("kantopay." + name + ".others") ? null : none;
+            boolean self = sender.hasPermission("kantopay." + name);
+            boolean others = sender.hasPermission("kantopay." + name + ".others");
+            if (!self && !others) return none;
+            return args.length == 1 && others ? null : none;
         }
         if (!name.equals("kantopay") || args.length == 0) {
             return none;
@@ -976,32 +991,55 @@ final class KantoPayCommands {
             if (!plugin.isEnabled()) return;
             if (isBedrockForm) {
                 final boolean isSelf = viewer.getName().equalsIgnoreCase(playerName);
-                final boolean canClaim = isSelf || viewer.hasPermission("kantopay.redeliver.others");
-                plugin.syncFor(viewer, () -> {
-                    if (!viewer.isOnline()) return;
-                    int free = pendList.isEmpty() ? -1 : plugin.freeSlots(playerName);
-                    List<String> pendingLines = new ArrayList<>(pendList.size());
-                    for (Delivery d : pendList) {
-                        pendingLines.add(d.label() + " -> " + d.statusLine(plugin.core, free));
-                    }
-                    List<String> renewNames = new ArrayList<>(renewables.size());
+                final boolean canClaim = isSelf
+                        ? viewer.hasPermission("kantopay.redeliver")
+                        : viewer.hasPermission("kantopay.redeliver.others");
+                final boolean canRenew = isSelf && viewer.hasPermission("kantopay.renew");
+                final List<String> renewNames = new ArrayList<>();
+                if (canRenew) {
                     for (StatsCache.RenewablePackage rp : renewables) {
                         if (rp.productName != null && !rp.productName.isEmpty()) renewNames.add(rp.productName);
                     }
-                    List<String> histLines = new ArrayList<>(history.size());
-                    for (PurchasesGui.PurchaseEntry pe : history) {
-                        histLines.add(pe.product + " (" + pe.amount + ")" + (pe.date.isEmpty() ? "" : " " + (pe.date.length() > 10 ? pe.date.substring(0, 10) : pe.date)));
+                }
+                final List<String> histLines = new ArrayList<>(history.size());
+                for (PurchasesGui.PurchaseEntry pe : history) {
+                    histLines.add(pe.product + " (" + pe.amount + ")" + (pe.date.isEmpty() ? "" : " " + (pe.date.length() > 10 ? pe.date.substring(0, 10) : pe.date)));
+                }
+                final java.util.UUID viewerId = viewer.getUniqueId();
+                final java.util.function.IntConsumer openForm = knownFree -> plugin.syncFor(viewer, () -> {
+                    Player online = Bukkit.getPlayer(viewerId);
+                    if (online == null || !online.isOnline()) return;
+                    List<String> pendingLines = new ArrayList<>(pendList.size());
+                    for (Delivery d : pendList) {
+                        pendingLines.add(d.label() + " -> " + d.statusLine(plugin.core, knownFree));
                     }
-                    BedrockForms.openPurchases(plugin.core, viewer.getName(), viewerUuid, playerName,
+                    BedrockForms.openPurchases(plugin.core, online.getName(), viewerUuid, playerName,
                             pendingLines, renewNames, histLines, canClaim, isSelf,
-                            () -> plugin.syncFor(viewer, () -> {
-                                if (!viewer.isOnline()) return;
-                                if (isSelf) runSelfRedeliver(viewer);
-                                else redeliver(viewer, playerName);
+                            () -> plugin.syncFor(online, () -> {
+                                if (!online.isOnline()) return;
+                                if (isSelf) {
+                                    if (online.hasPermission("kantopay.redeliver")) runSelfRedeliver(online);
+                                } else if (online.hasPermission("kantopay.redeliver.others")) {
+                                    redeliver(online, playerName);
+                                }
                             }),
-                            prod -> plugin.syncFor(viewer, () -> {
-                                if (viewer.isOnline()) plugin.shop.renew(viewer, prod);
+                            prod -> plugin.syncFor(online, () -> {
+                                if (!online.isOnline()) return;
+                                if (!online.hasPermission("kantopay.renew")) {
+                                    plugin.send(online, "no-permission", "&cYou don't have permission.");
+                                    return;
+                                }
+                                plugin.shop.renew(online, prod);
                             }));
+                });
+                if (plugin.requiresAsyncSlotCheck() && !pendList.isEmpty()) {
+                    plugin.checkSlots(playerName, openForm);
+                    return;
+                }
+                plugin.syncFor(viewer, () -> {
+                    if (!viewer.isOnline()) return;
+                    int free = pendList.isEmpty() ? -1 : plugin.freeSlots(playerName);
+                    openForm.accept(free);
                 });
                 return;
             }
@@ -1147,6 +1185,9 @@ final class KantoPayCommands {
     // because delivery is exactly-once; rate-limited to protect the API.
     void redeliver(CommandSender to, String playerName) {
         long now = System.currentTimeMillis();
+        if (redeliverCooldown.size() > 256) {
+            redeliverCooldown.entrySet().removeIf(e -> now - e.getValue() > REDELIVER_COOLDOWN_MS);
+        }
         String key = playerName.toLowerCase(Locale.ROOT);
         Long last = redeliverCooldown.get(key);
         if (last != null && now - last < REDELIVER_COOLDOWN_MS) {

@@ -144,8 +144,8 @@ public class MenuGui implements KantoPayGui {
     @SuppressWarnings("deprecation")
     static void applyGlint(ItemMeta meta) {   // package-private: ItemCodec reuses it
         try {
-            org.bukkit.enchantments.Enchantment ench = org.bukkit.enchantments.Enchantment.getByName("DURABILITY");
-            if (ench == null) ench = org.bukkit.enchantments.Enchantment.getByName("UNBREAKING");
+            org.bukkit.enchantments.Enchantment ench = ItemCodec.resolveEnchantment("unbreaking");
+            if (ench == null) ench = org.bukkit.enchantments.Enchantment.getByName("DURABILITY");
             if (ench == null) return;
             meta.addEnchant(ench, 1, true);
             meta.addItemFlags(ItemFlag.HIDE_ENCHANTS);
@@ -154,19 +154,28 @@ public class MenuGui implements KantoPayGui {
         }
     }
 
-    @SuppressWarnings("deprecation") // setOwner(String) is the deliberate 1.8 fallback
     static void applyHead(SkullMeta meta, String owner) {
         String name = owner == null ? null : owner.trim();
         if (name == null || !name.matches("[A-Za-z0-9_]{1,16}")) return; // valid MC name only
         try {
-            meta.setOwnerProfile(Bukkit.createPlayerProfile(name)); // 1.18+, no web call
-        } catch (Throwable t1) {
-            try {
-                meta.setOwner(name); // 1.8..1.20 (deprecated): stores the name, resolves async
-            } catch (Throwable ignored) {
-                // no skull API on this version - leave the default head
+            if (SpigotSkullHelper.applyToMeta(meta, name)) {
+                return;
             }
+        } catch (Throwable ignored) {
+            // Pre-1.18 servers lack PlayerProfile API.
         }
+        try {
+            org.bukkit.entity.Player online = Bukkit.getPlayerExact(name);
+            if (online != null) {
+                legacySetOwner(meta, online.getName());
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void legacySetOwner(SkullMeta meta, String onlineName) {
+        meta.setOwner(onlineName);
     }
 
     private static Method findHideTooltipMethod() {

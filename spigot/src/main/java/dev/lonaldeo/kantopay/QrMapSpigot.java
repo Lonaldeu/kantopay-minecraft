@@ -35,9 +35,32 @@ final class QrMapSpigot {
 
     private static final String MARKER = "§0§k§r§8KantoPay QR";
     private static final long AUTO_DISMISS_TICKS = 90L * 20L;
+    private static final Material FILLED_MAP_MAT = Material.matchMaterial("FILLED_MAP");
+    private static final Method GET_ITEM_IN_MAIN_HAND = findMainHandMethod();
+
+    private static Method findMainHandMethod() {
+        try {
+            return PlayerInventory.class.getMethod("getItemInMainHand");
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static ItemStack heldMainHand(Player p) {
+        PlayerInventory inv = p.getInventory();
+        if (GET_ITEM_IN_MAIN_HAND != null) {
+            try {
+                return (ItemStack) GET_ITEM_IN_MAIN_HAND.invoke(inv);
+            } catch (Throwable ignored) {
+            }
+        }
+        return inv.getItemInHand();
+    }
 
     private final KantoPayPlugin plugin;
     private volatile MapView mapView;
+    private volatile MapRenderer qrRenderer;
     private final ConcurrentHashMap<UUID, byte[]> pixelsByPlayer = new ConcurrentHashMap<>();
     private final Set<UUID> rendered = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<UUID, Integer> placedSlotByPlayer = new ConcurrentHashMap<>();
@@ -55,7 +78,10 @@ final class QrMapSpigot {
     }
 
     static boolean isQrItem(ItemStack item) {
-        if (item == null || item.getType() == Material.AIR || !item.hasItemMeta()) return false;
+        if (item == null) return false;
+        Material t = item.getType();
+        if (t != Material.MAP && t != FILLED_MAP_MAT) return false;
+        if (!item.hasItemMeta()) return false;
         ItemMeta meta = item.getItemMeta();
         return meta != null && meta.hasLore() && meta.getLore().contains(MARKER);
     }
@@ -72,58 +98,74 @@ final class QrMapSpigot {
         if (player == null || !player.isOnline() || pixels == null || pixels.length != QrMap.SIZE * QrMap.SIZE) {
             return;
         }
+        final UUID uuid = player.getUniqueId();
+        final String playerName = player.getName();
+        if (FoliaScheduler.PRESENT && mapView == null) {
+            // On Folia, Bukkit.createMap(overworld) must run on GlobalRegionScheduler.
+            plugin.sync(() -> {
+                MapView view = ensureMapView();
+                if (view == null || !plugin.isEnabled()) return;
+                Player online = Bukkit.getPlayer(uuid);
+                if (online != null && online.isOnline()) {
+                    showWithView(online, uuid, playerName, view, pixels, directPay, amount);
+                }
+            });
+            return;
+        }
         plugin.syncFor(player, () -> {
             if (!player.isOnline()) return;
             MapView view = ensureMapView();
             if (view == null) return;
-
-            UUID uuid = player.getUniqueId();
-            cancelExpiry(uuid);
-            clearPlacedSlot(player, uuid);
-
-            pixelsByPlayer.put(uuid, pixels);
-            rendered.remove(uuid);
-
-            ItemStack mapItem = buildMapItem(view);
-            boolean bedrock = plugin.core.crossplay.isBedrock(player.getName(), uuid.toString());
-            boolean shown = false;
-
-            if (!bedrock) {
-                try {
-                    shown = SpigotFakeHand.send(player, mapItem);
-                } catch (Throwable ignored) {
-                    // CraftBukkit / pre-1.18 - fall back to an empty hotbar slot below
-                }
-            }
-            if (!shown) {
-                shown = placeInEmptyHotbar(player, uuid, mapItem);
-            }
-            if (!shown) {
-                pixelsByPlayer.remove(uuid);
-                rendered.remove(uuid);
-                return;
-            }
-
-            try {
-                player.sendMap(view);
-            } catch (Throwable ignored) {
-            }
-
-            if (directPay) {
-                plugin.send(player, "qr-map-hint",
-                        "&e&lScan the QR in your hand &7with GCash, Maya or any QR Ph app &8(switch slot to close)");
-            } else {
-                plugin.send(player, "qr-map-url-hint",
-                        "&e&lScan the QR in your hand &7with your phone camera to open checkout &8(switch slot to close)");
-            }
-
-            final String playerName = player.getName();
-            long expiresAt = System.currentTimeMillis() + AUTO_DISMISS_TICKS * 50L;
-            expiresAtByPlayer.put(uuid, expiresAt);
-            sendCountdownBar(player, uuid, directPay, amount);
-            scheduleActionbarTick(player, uuid, directPay, amount);
-            expiryByPlayer.put(uuid, plugin.asyncLater(() -> dismiss(playerName), AUTO_DISMISS_TICKS));
+            showWithView(player, uuid, playerName, view, pixels, directPay, amount);
         });
+    }
+
+    private void showWithView(Player player, UUID uuid, String playerName, MapView view,
+                              byte[] pixels, boolean directPay, String amount) {
+        cancelExpiry(uuid);
+        clearPlacedSlot(player, uuid);
+
+        pixelsByPlayer.put(uuid, pixels);
+        rendered.remove(uuid);
+
+        ItemStack mapItem = buildMapItem(view);
+        boolean bedrock = plugin.core.crossplay.isBedrock(playerName, uuid.toString());
+        boolean shown = false;
+
+        if (!bedrock) {
+            try {
+                shown = SpigotFakeHand.send(player, mapItem);
+            } catch (Throwable ignored) {
+                // CraftBukkit / pre-1.18 - fall back to an empty hotbar slot below
+            }
+        }
+        if (!shown) {
+            shown = placeInEmptyHotbar(player, uuid, mapItem);
+        }
+        if (!shown) {
+            pixelsByPlayer.remove(uuid);
+            rendered.remove(uuid);
+            return;
+        }
+
+        try {
+            player.sendMap(view);
+        } catch (Throwable ignored) {
+        }
+
+        if (directPay) {
+            plugin.send(player, "qr-map-hint",
+                    "&e&lScan the QR in your hand &7with GCash, Maya or any QR Ph app &8(switch slot to close)");
+        } else {
+            plugin.send(player, "qr-map-url-hint",
+                    "&e&lScan the QR in your hand &7with your phone camera to open checkout &8(switch slot to close)");
+        }
+
+        long expiresAt = System.currentTimeMillis() + AUTO_DISMISS_TICKS * 50L;
+        expiresAtByPlayer.put(uuid, expiresAt);
+        sendCountdownBar(player, uuid, directPay, amount);
+        scheduleActionbarTick(uuid, directPay, amount);
+        expiryByPlayer.put(uuid, plugin.asyncLater(() -> dismiss(playerName), AUTO_DISMISS_TICKS));
     }
 
     void dismiss(String playerName) {
@@ -132,6 +174,20 @@ final class QrMapSpigot {
             Player p = Bukkit.getPlayerExact(playerName);
             if (p != null && p.isOnline()) dismiss(p);
         });
+    }
+
+    void dismissOnQuit(Player player) {
+        if (player == null) return;
+        UUID uuid = player.getUniqueId();
+        cancelExpiry(uuid);
+        pixelsByPlayer.remove(uuid);
+        rendered.remove(uuid);
+        try {
+            clearPlacedSlot(player, uuid);
+        } catch (Throwable ignored) {
+            placedSlotByPlayer.remove(uuid);
+            previousSlotByPlayer.remove(uuid);
+        }
     }
 
     void dismiss(Player player) {
@@ -144,11 +200,15 @@ final class QrMapSpigot {
         if (!hadActive && placed == null) return;
 
         plugin.syncFor(player, () -> {
-            if (!player.isOnline()) return;
+            if (!player.isOnline()) {
+                placedSlotByPlayer.remove(uuid);
+                previousSlotByPlayer.remove(uuid);
+                return;
+            }
             clearActionBar(player);
             clearPlacedSlot(player, uuid);
             try {
-                SpigotFakeHand.send(player, player.getInventory().getItemInHand());
+                SpigotFakeHand.send(player, heldMainHand(player));
             } catch (Throwable ignored) {
             }
             try {
@@ -166,11 +226,14 @@ final class QrMapSpigot {
         expiresAtByPlayer.clear();
         for (UUID uuid : new ArrayList<>(pixelsByPlayer.keySet())) {
             Player p = Bukkit.getPlayer(uuid);
-            if (p != null && p.isOnline()) {
-                if (!FoliaScheduler.PRESENT) {
-                    clearActionBar(p);
-                } else if (plugin.isEnabled()) {
-                    plugin.syncFor(p, () -> clearActionBar(p));
+            if (p != null && p.isOnline() && !FoliaScheduler.PRESENT) {
+                clearActionBar(p);
+                if (!placedSlotByPlayer.containsKey(uuid)) {
+                    try {
+                        SpigotFakeHand.send(p, heldMainHand(p));
+                        p.updateInventory();
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
         }
@@ -182,16 +245,23 @@ final class QrMapSpigot {
         rendered.clear();
         for (UUID uuid : new ArrayList<>(placedSlotByPlayer.keySet())) {
             Player p = Bukkit.getPlayer(uuid);
-            if (!FoliaScheduler.PRESENT) {
-                if (p != null) clearPlacedSlot(p, uuid);
-                placedSlotByPlayer.remove(uuid);
-            } else if (p != null && plugin.isEnabled()) {
-                plugin.syncFor(p, () -> clearPlacedSlot(p, uuid));
+            if (!FoliaScheduler.PRESENT && p != null) {
+                clearPlacedSlot(p, uuid);
             } else {
                 placedSlotByPlayer.remove(uuid);
             }
         }
         previousSlotByPlayer.clear();
+        MapView view = this.mapView;
+        MapRenderer renderer = this.qrRenderer;
+        this.mapView = null;
+        this.qrRenderer = null;
+        if (view != null && renderer != null) {
+            try {
+                view.removeRenderer(renderer);
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     /**
@@ -233,7 +303,7 @@ final class QrMapSpigot {
         expiresAtByPlayer.remove(uuid);
     }
 
-    private void scheduleActionbarTick(Player player, UUID uuid, boolean directPay, String amount) {
+    private void scheduleActionbarTick(UUID uuid, boolean directPay, String amount) {
         if (!plugin.isEnabled() || !pixelsByPlayer.containsKey(uuid)) return;
         Long expiresAt = expiresAtByPlayer.get(uuid);
         if (expiresAt == null || System.currentTimeMillis() >= expiresAt) return;
@@ -241,11 +311,13 @@ final class QrMapSpigot {
             if (!plugin.isEnabled() || !pixelsByPlayer.containsKey(uuid)) return;
             Long exp = expiresAtByPlayer.get(uuid);
             if (exp == null || System.currentTimeMillis() >= exp) return;
-            plugin.syncFor(player, () -> {
-                if (!player.isOnline() || !pixelsByPlayer.containsKey(uuid)) return;
-                sendCountdownBar(player, uuid, directPay, amount);
+            Player online = Bukkit.getPlayer(uuid);
+            if (online == null || !online.isOnline()) return;
+            plugin.syncFor(online, () -> {
+                if (!online.isOnline() || !pixelsByPlayer.containsKey(uuid)) return;
+                sendCountdownBar(online, uuid, directPay, amount);
             });
-            scheduleActionbarTick(player, uuid, directPay, amount);
+            scheduleActionbarTick(uuid, directPay, amount);
         }, 20L);
         Platform.Task old = actionbarByPlayer.put(uuid, task);
         if (old != null) old.cancel();
@@ -330,11 +402,14 @@ final class QrMapSpigot {
         ItemMeta raw = item.getItemMeta();
         if (raw instanceof MapMeta) {
             MapMeta meta = (MapMeta) raw;
+            boolean bound = false;
             try {
                 meta.setMapView(view);
+                bound = true;
             } catch (Throwable t) {
                 try {
                     meta.setMapId(id);
+                    bound = true;
                 } catch (Throwable ignored) {
                 }
             }
@@ -345,6 +420,12 @@ final class QrMapSpigot {
             } catch (Throwable ignored) {
             }
             item.setItemMeta(meta);
+            if (!bound) {
+                try {
+                    item.setDurability((short) id);
+                } catch (Throwable ignored) {
+                }
+            }
         } else if (raw != null) {
             raw.setDisplayName(Text.fit(ShopData.renderItemLine("&e&lScan QR to Pay", "§e")));
             raw.setLore(Collections.singletonList(MARKER));
@@ -373,12 +454,14 @@ final class QrMapSpigot {
         }
         if (view == null) {
             view = Bukkit.createMap(world);
-            int id = mapId(view);
+            final int id = mapId(view);
             if (id >= 0) {
-                try {
-                    Files.write(idFile.toPath(), String.valueOf(id).getBytes(StandardCharsets.UTF_8));
-                } catch (Throwable ignored) {
-                }
+                plugin.async(() -> {
+                    try {
+                        Files.write(idFile.toPath(), String.valueOf(id).getBytes(StandardCharsets.UTF_8));
+                    } catch (Throwable ignored) {
+                    }
+                });
             }
         }
         for (MapRenderer r : new ArrayList<>(view.getRenderers())) {
@@ -392,7 +475,7 @@ final class QrMapSpigot {
             view.setLocked(true);
         } catch (Throwable ignored) {
         }
-        view.addRenderer(new MapRenderer(true) {
+        MapRenderer renderer = new MapRenderer(true) {
             @Override
             public void render(MapView v, MapCanvas canvas, Player player) {
                 if (player == null) return;
@@ -407,7 +490,9 @@ final class QrMapSpigot {
                     }
                 }
             }
-        });
+        };
+        view.addRenderer(renderer);
+        this.qrRenderer = renderer;
         this.mapView = view;
         return view;
     }

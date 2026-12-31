@@ -89,10 +89,10 @@ final class ItemCodec {
         } catch (Throwable ignored) {
             // Spigot / older Bukkit: fall through to BukkitObjectOutputStream.
         }
-        try (ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
-            BukkitObjectOutputStream out = new BukkitObjectOutputStream(bos);
+        try (ByteArrayOutputStream bos = new ByteArrayOutputStream();
+             BukkitObjectOutputStream out = new BukkitObjectOutputStream(bos)) {
             out.writeObject(item);
-            out.close();
+            out.flush();
             d.data = Base64.getEncoder().encodeToString(bos.toByteArray());
             d.dataVersion = serverVersion();
         } catch (Throwable t) {
@@ -176,7 +176,7 @@ final class ItemCodec {
     }
 
     @SuppressWarnings("deprecation")
-    private static Enchantment resolveEnchantment(String raw) {
+    static Enchantment resolveEnchantment(String raw) {
         if (raw == null) return null;
         String clean = raw.trim();
         if (clean.isEmpty()) return null;

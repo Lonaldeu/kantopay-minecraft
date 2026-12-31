@@ -7,6 +7,7 @@ import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.Skull;
 import org.bukkit.entity.Player;
+import org.bukkit.inventory.meta.SkullMeta;
 import org.bukkit.profile.PlayerProfile;
 
 import java.util.ArrayList;
@@ -22,6 +23,7 @@ import java.util.concurrent.ConcurrentHashMap;
 final class SpigotSkullHelper {
 
     private static final long CACHE_TTL_MS = 30L * 60_000L;
+    private static final long NEGATIVE_CACHE_TTL_MS = 5L * 60_000L;
     private static final int MAX_CACHE_ENTRIES = 64;
 
     private static final class CachedProfile {
@@ -52,11 +54,46 @@ final class SpigotSkullHelper {
     private SpigotSkullHelper() {
     }
 
+    static boolean applyToMeta(SkullMeta meta, String playerName) {
+        String key = playerName.toLowerCase(Locale.ROOT);
+        Player online = Bukkit.getPlayerExact(playerName);
+        if (online != null) {
+            PlayerProfile prof = online.getPlayerProfile();
+            if (prof != null) {
+                putCache(key, prof, CACHE_TTL_MS);
+                meta.setOwnerProfile(prof);
+                return true;
+            }
+        }
+        long now = System.currentTimeMillis();
+        CachedProfile cached = CACHE.get(key);
+        if (cached != null && now < cached.expiresAtMs) {
+            if (cached.profile != null) {
+                meta.setOwnerProfile(cached.profile);
+            }
+            return true;
+        }
+        // Trigger background resolution so subsequent opens show the resolved skin without blocking.
+        if (IN_FLIGHT.putIfAbsent(key, java.util.Collections.emptyList()) == null) {
+            Bukkit.createPlayerProfile(playerName).update().whenComplete((resolved, err) -> {
+                IN_FLIGHT.remove(key);
+                if (err != null || resolved == null) {
+                    putCache(key, null, NEGATIVE_CACHE_TTL_MS);
+                } else {
+                    putCache(key, resolved, CACHE_TTL_MS);
+                }
+            });
+        }
+        return true;
+    }
+
     static boolean tryApplyAsync(KantoPayPlugin plugin, Block block, String playerName) {
         BlockState state = block.getState();
         if (!(state instanceof Skull)) return true;
-        Skull skull = (Skull) state;
+        return tryApplyAsync(plugin, block, (Skull) state, playerName);
+    }
 
+    static boolean tryApplyAsync(KantoPayPlugin plugin, Block block, Skull skull, String playerName) {
         PlayerProfile current = skull.getOwnerProfile();
         if (current != null && playerName.equalsIgnoreCase(current.getName()) && current.isComplete()) {
             return true;
@@ -67,7 +104,7 @@ final class SpigotSkullHelper {
         if (online != null) {
             PlayerProfile prof = online.getPlayerProfile();
             if (prof != null) {
-                putCache(key, prof);
+                putCache(key, prof, CACHE_TTL_MS);
                 skull.setOwnerProfile(prof);
                 skull.update(true, false);
                 return true;
@@ -77,8 +114,10 @@ final class SpigotSkullHelper {
         long now = System.currentTimeMillis();
         CachedProfile cached = CACHE.get(key);
         if (cached != null && now < cached.expiresAtMs) {
-            skull.setOwnerProfile(cached.profile);
-            skull.update(true, false);
+            if (cached.profile != null) {
+                skull.setOwnerProfile(cached.profile);
+                skull.update(true, false);
+            }
             return true;
         }
 
@@ -86,7 +125,7 @@ final class SpigotSkullHelper {
         boolean startLookup = false;
         synchronized (IN_FLIGHT) {
             List<BlockPos> waiters = IN_FLIGHT.get(key);
-            if (waiters == null) {
+            if (waiters == null || waiters.isEmpty()) {
                 waiters = new ArrayList<>(2);
                 waiters.add(pos);
                 IN_FLIGHT.put(key, waiters);
@@ -102,8 +141,12 @@ final class SpigotSkullHelper {
             synchronized (IN_FLIGHT) {
                 targets = IN_FLIGHT.remove(key);
             }
-            if (err != null || resolved == null || targets == null || !plugin.isEnabled()) return;
-            putCache(key, resolved);
+            if (err != null || resolved == null) {
+                putCache(key, null, NEGATIVE_CACHE_TTL_MS);
+                return;
+            }
+            if (targets == null || !plugin.isEnabled()) return;
+            putCache(key, resolved, CACHE_TTL_MS);
             for (BlockPos bp : targets) {
                 World world = Bukkit.getWorld(bp.world);
                 if (world == null) continue;
@@ -122,7 +165,7 @@ final class SpigotSkullHelper {
         return true;
     }
 
-    private static void putCache(String key, PlayerProfile profile) {
+    private static void putCache(String key, PlayerProfile profile, long ttlMs) {
         long now = System.currentTimeMillis();
         if (CACHE.size() >= MAX_CACHE_ENTRIES) {
             CACHE.entrySet().removeIf(e -> now >= e.getValue().expiresAtMs);
@@ -130,7 +173,7 @@ final class SpigotSkullHelper {
                 CACHE.clear();
             }
         }
-        CACHE.put(key, new CachedProfile(profile, now + CACHE_TTL_MS));
+        CACHE.put(key, new CachedProfile(profile, now + ttlMs));
     }
 
     static void clearCache() {

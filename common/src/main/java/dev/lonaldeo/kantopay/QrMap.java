@@ -119,9 +119,23 @@ final class QrMap {
         if (b64.isEmpty()) return null;
         try {
             byte[] raw = Base64.getDecoder().decode(b64);
-            BufferedImage img = ImageIO.read(new ByteArrayInputStream(raw));
-            if (img == null || img.getWidth() <= 0 || img.getHeight() <= 0) return null;
-            return toMapPixels(img);
+            try (javax.imageio.stream.ImageInputStream iis =
+                    new javax.imageio.stream.MemoryCacheImageInputStream(new ByteArrayInputStream(raw))) {
+                java.util.Iterator<javax.imageio.ImageReader> readers = ImageIO.getImageReaders(iis);
+                if (!readers.hasNext()) return null;
+                javax.imageio.ImageReader reader = readers.next();
+                try {
+                    reader.setInput(iis, true, true);
+                    int w = reader.getWidth(0);
+                    int h = reader.getHeight(0);
+                    if (w <= 0 || h <= 0 || w > 2048 || h > 2048) return null;
+                    BufferedImage img = reader.read(0);
+                    if (img == null) return null;
+                    return toMapPixels(img);
+                } finally {
+                    reader.dispose();
+                }
+            }
         } catch (Throwable ignored) {
             return null;
         }

@@ -19,14 +19,17 @@ import org.slf4j.Logger;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
@@ -54,35 +57,60 @@ public final class ServerPlatform implements Platform {
     // Bounded daemon pool for async I/O (SSE, polling, stats, shop) so slow HTTP calls do not
     // stall heartbeats or wakes. The core's dispatch lock serializes deliveries.
     private final AtomicInteger threadSeq = new AtomicInteger();
-    private final ScheduledExecutorService exec = Executors.newScheduledThreadPool(4, r -> {
-        Thread t = new Thread(r, "KantoPay-" + threadSeq.incrementAndGet());
-        t.setDaemon(true);
-        return t;
-    });
+    private volatile ScheduledExecutorService exec;
+    private final Set<String> onlinePlayers = ConcurrentHashMap.newKeySet();
 
     private volatile MinecraftServer server;
     private volatile YamlConfig config = YamlConfig.empty();
     private volatile YamlConfig messages = YamlConfig.empty();
     private volatile YamlConfig celebrations = YamlConfig.empty();
     private volatile boolean enabled = false;
+    private volatile boolean configLoadedAtCtor = false;
+    private volatile long configMtimeAtCtor = -1L;
+    private volatile long configSizeAtCtor = -1L;
+    private volatile Method msptMethod;
+    private volatile int msptKind = 0; // 0=unknown, 1=ms double/float, 2=nanos long, -1=none
 
     public ServerPlatform(Path dataDir, Logger logger, String version) {
         this.dataDir = dataDir;
         this.logger = logger;
         this.version = version;
-        if (Files.exists(dataDir.resolve("config.yml"))) {
-            this.config = YamlConfig.load(dataDir.resolve("config.yml"), log);
+        Path cfgFile = dataDir.resolve("config.yml");
+        if (Files.exists(cfgFile)) {
+            this.config = YamlConfig.load(cfgFile, log);
+            this.configLoadedAtCtor = true;
+            try {
+                this.configMtimeAtCtor = Files.getLastModifiedTime(cfgFile).toMillis();
+                this.configSizeAtCtor = Files.size(cfgFile);
+            } catch (IOException ignored) {
+                this.configLoadedAtCtor = false;
+            }
         }
         this.core = new KantoPayCore(this);
         this.core.shop.loadDiskCache();
         this.shop = new ModShop(this);
     }
 
+    private synchronized ScheduledExecutorService ensureExec() {
+        ScheduledExecutorService cur = exec;
+        if (cur == null || cur.isShutdown()) {
+            cur = Executors.newScheduledThreadPool(4, r -> {
+                Thread t = new Thread(r, "KantoPay-" + threadSeq.incrementAndGet());
+                t.setDaemon(true);
+                return t;
+            });
+            exec = cur;
+        }
+        return cur;
+    }
+
     // Lifecycle (called by the loader-specific class)
 
     public void onServerStarted(MinecraftServer server) {
         this.server = server;
+        onlinePlayers.clear();
         enabled = true;
+        ensureExec();
         try {
             Files.createDirectories(dataDir);
         } catch (IOException e) {
@@ -98,8 +126,17 @@ public final class ServerPlatform implements Platform {
 
     public void onServerStopping() {
         enabled = false;
+        shop.clear();
         core.disable();
-        exec.shutdownNow();
+        ScheduledExecutorService cur;
+        synchronized (this) {
+            cur = exec;
+            exec = null;
+        }
+        if (cur != null) cur.shutdownNow();
+        onlinePlayers.clear();
+        soundIds.clear();
+        this.server = null;
         logger.info("KantoPay mod disabled!");
     }
 
@@ -107,10 +144,12 @@ public final class ServerPlatform implements Platform {
     // moment a player logs in they are not in the player list yet, so a lookup answers null
     // and a Bedrock player behind a Floodgate proxy would go unrecognised (see Crossplay).
     public void onJoin(String playerName, String uuid) {
+        if (playerName != null) onlinePlayers.add(playerName.toLowerCase(Locale.ROOT));
         core.onPlayerJoin(playerName, uuid);
     }
 
     public void onQuit(String playerName) {
+        if (playerName != null) onlinePlayers.remove(playerName.toLowerCase(Locale.ROOT));
         shop.onQuit(playerName);
         core.onPlayerQuit(playerName);
     }
@@ -164,11 +203,27 @@ public final class ServerPlatform implements Platform {
         for (String name : new String[]{"config.yml", "messages.yml", "celebrations.yml"}) {
             ConfigUpgrade.run(dataDir.resolve(name), getClass().getResourceAsStream("/" + name), version, false, log);
         }
-        config = YamlConfig.load(dataDir.resolve("config.yml"), log);
+        Path cfgFile = dataDir.resolve("config.yml");
+        boolean skipCfg = false;
+        if (configLoadedAtCtor) {
+            configLoadedAtCtor = false;
+            try {
+                if (Files.exists(cfgFile)
+                        && Files.getLastModifiedTime(cfgFile).toMillis() == configMtimeAtCtor
+                        && Files.size(cfgFile) == configSizeAtCtor) {
+                    skipCfg = true;
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        if (!skipCfg) {
+            config = YamlConfig.load(cfgFile, log);
+        }
         messages = YamlConfig.load(dataDir.resolve("messages.yml"), log);
         celebrations = YamlConfig.load(dataDir.resolve("celebrations.yml"), log);
         if (server != null) {
-            ModCommands.syncDynamicMenus(server, this, core.shop.menus());
+            final MinecraftServer s = server;
+            sync(() -> ModCommands.syncDynamicMenus(s, this, core.shop.menus()));
         }
     }
 
@@ -189,14 +244,35 @@ public final class ServerPlatform implements Platform {
     public double averageMspt() {
         MinecraftServer s = server;
         if (s == null) return Double.NaN;
-        try {
-            Object v = s.getClass().getMethod("getCurrentSmoothedTickTime").invoke(s);
-            if (v instanceof Number) return ((Number) v).doubleValue();
-        } catch (Throwable ignored) {
+        int kind = msptKind;
+        Method m = msptMethod;
+        if (kind == 0) {
+            try {
+                m = s.getClass().getMethod("getCurrentSmoothedTickTime");
+                kind = 1;
+            } catch (Throwable ignored) {
+                try {
+                    m = s.getClass().getMethod("getAverageTickTimeNanos");
+                    kind = 2;
+                } catch (Throwable ignored2) {
+                    try {
+                        m = s.getClass().getMethod("getAverageTickTime");
+                        kind = 1;
+                    } catch (Throwable ignored3) {
+                        kind = -1;
+                    }
+                }
+            }
+            msptMethod = m;
+            msptKind = kind;
         }
+        if (kind < 0 || m == null) return Double.NaN;
         try {
-            Object v = s.getClass().getMethod("getAverageTickTimeNanos").invoke(s);
-            if (v instanceof Number) return ((Number) v).doubleValue() / 1_000_000.0;
+            Object v = m.invoke(s);
+            if (v instanceof Number) {
+                double n = ((Number) v).doubleValue();
+                return kind == 2 ? n / 1_000_000.0 : n;
+            }
         } catch (Throwable ignored) {
         }
         return Double.NaN;
@@ -247,25 +323,41 @@ public final class ServerPlatform implements Platform {
 
     @Override
     public void async(Runnable task) {
-        exec.execute(() -> run(task));
+        ScheduledExecutorService cur = exec;
+        if (!enabled || cur == null || cur.isShutdown()) return;
+        try {
+            cur.execute(() -> run(task));
+        } catch (RejectedExecutionException ignored) {
+        }
     }
 
     @Override
     public void sync(Runnable task) {
         MinecraftServer s = server;
-        if (s == null) return;
+        if (!enabled || s == null) return;
         s.execute(() -> run(task));
     }
 
     @Override
     public Task asyncLater(Runnable task, long delayTicks) {
-        final ScheduledFuture<?> f = exec.schedule(() -> run(task), Math.max(1L, delayTicks) * 50L, TimeUnit.MILLISECONDS);
-        return () -> f.cancel(false);
+        ScheduledExecutorService cur = exec;
+        if (!enabled || cur == null || cur.isShutdown()) return () -> {};
+        try {
+            final ScheduledFuture<?> f = cur.schedule(() -> run(task), Math.max(1L, delayTicks) * 50L, TimeUnit.MILLISECONDS);
+            return () -> f.cancel(false);
+        } catch (RejectedExecutionException ignored) {
+            return () -> {};
+        }
     }
 
     @Override
     public void syncLater(Runnable task, long delayTicks) {
-        exec.schedule(() -> sync(task), Math.max(1L, delayTicks) * 50L, TimeUnit.MILLISECONDS);
+        ScheduledExecutorService cur = exec;
+        if (!enabled || cur == null || cur.isShutdown()) return;
+        try {
+            cur.schedule(() -> sync(task), Math.max(1L, delayTicks) * 50L, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException ignored) {
+        }
     }
 
     // An executor swallows exceptions silently; the server thread would kill the server.
@@ -286,7 +378,7 @@ public final class ServerPlatform implements Platform {
 
     @Override
     public boolean isOnline(String player) {
-        return player(player) != null;
+        return player != null && onlinePlayers.contains(player.toLowerCase(Locale.ROOT));
     }
 
     // Empty slots in the 36-slot main inventory (hotbar + storage), matching what the
@@ -326,6 +418,32 @@ public final class ServerPlatform implements Platform {
         ServerPlayer p = player(player);
         if (p == null || text == null || text.isEmpty()) return;
         p.sendSystemMessage(ModText.of(text));
+    }
+
+    @Override
+    public void sendClickableCommand(String player, String legacyText, String command, String hover) {
+        ServerPlayer p = player(player);
+        if (p == null || legacyText == null || legacyText.isEmpty()) return;
+        if (command == null || command.isEmpty() || core.crossplay.isBedrock(p.getScoreboardName(), p.getUUID().toString())) {
+            p.sendSystemMessage(ModText.legacy(Chat.color(legacyText)));
+            return;
+        }
+        Component hoverComp = (hover != null && !hover.isEmpty()) ? ModText.legacy(Chat.color(hover)) : null;
+        p.sendSystemMessage(ModGuiCompat.commandComponent(ModText.legacy(Chat.color(legacyText)), command, hoverComp));
+    }
+
+    @Override
+    public void sendClickableUrl(String player, String legacyText, String url) {
+        ServerPlayer p = player(player);
+        if (p == null || legacyText == null || legacyText.isEmpty()) return;
+        if (!Chat.isHttpUrl(url) || core.crossplay.isBedrock(p.getScoreboardName(), p.getUUID().toString())) {
+            p.sendSystemMessage(ModText.legacy(Chat.color(legacyText) + (Chat.isHttpUrl(url) ? " §f" + url : "")));
+            return;
+        }
+        p.sendSystemMessage(ModGuiCompat.linkComponent(
+                ModText.legacy(Chat.color(legacyText)),
+                url,
+                ModText.legacy("§7Open: §f" + url)));
     }
 
     @Override
@@ -498,7 +616,7 @@ public final class ServerPlatform implements Platform {
 
     // Staff = whoever could run /kantopay reload: op level 2, via the same per-version
     // predicate ModCommands uses (permissions are the one API that differs by version).
-    private final java.util.function.Predicate<net.minecraft.commands.CommandSourceStack> staff = ModPerms.gamemasters();
+    private final java.util.function.Predicate<net.minecraft.commands.CommandSourceStack> staff = ModPerms.node("kantopay.notify", false);
 
     @Override
     public void notifyStaff(String legacyText) {
@@ -514,6 +632,12 @@ public final class ServerPlatform implements Platform {
     public boolean isStaff(String player) {
         ServerPlayer p = player(player);
         return p != null && staff.test(p.createCommandSourceStack());
+    }
+
+    @Override
+    public boolean isAdmin(String player) {
+        ServerPlayer p = player(player);
+        return p != null && ModPerms.has(p.createCommandSourceStack(), "kantopay.admin", false);
     }
 
     // Parsed exactly as dispatch will parse it (same dispatcher, same console source), so this

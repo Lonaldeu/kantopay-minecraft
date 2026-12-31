@@ -18,6 +18,13 @@ final class Floodgate {
     private Floodgate() {
     }
 
+    static synchronized void reset() {
+        absent = false;
+        api = null;
+        getPlayerPrefix = null;
+        isFloodgatePlayer = null;
+    }
+
     private static synchronized Object api() {
         if (api != null || absent) return api;
         try {

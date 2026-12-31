@@ -83,9 +83,15 @@ final class YamlConfig implements Platform.Config {
 
     private Object get(String path) {
         Object cur = root;
-        for (String part : path.split("\\.")) {
+        int start = 0;
+        int len = path.length();
+        while (start <= len) {
             if (!(cur instanceof Map)) return null;
+            int dot = path.indexOf('.', start);
+            String part = dot < 0 ? path.substring(start) : path.substring(start, dot);
             cur = ((Map<?, ?>) cur).get(part);
+            if (dot < 0) break;
+            start = dot + 1;
         }
         return cur;
     }

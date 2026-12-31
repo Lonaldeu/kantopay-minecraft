@@ -32,9 +32,16 @@ final class ShopService {
         }
     }
 
+    void clearCooldowns() {
+        actionCooldown.clear();
+    }
+
     boolean checkActionCooldown(Player player) {
         if (player == null) return true;
         long now = System.currentTimeMillis();
+        if (actionCooldown.size() > 256) {
+            actionCooldown.entrySet().removeIf(e -> now - e.getValue() > ACTION_COOLDOWN_MS);
+        }
         String key = player.getName().toLowerCase(Locale.ROOT);
         Long last = actionCooldown.get(key);
         if (last != null && now - last < ACTION_COOLDOWN_MS) {
@@ -132,7 +139,10 @@ final class ShopService {
             plugin.core.stats.warmPlayerAsync(player.getName());
         }
         if (BedrockForms.openMenu(plugin.core, player.getName(), player.getUniqueId().toString(),
-                menu, catalog(), menuActions(player, menu))) {
+                menu, catalog(), menuActions(player, menu),
+                player.hasPermission("kantopay.buy"),
+                player.hasPermission("kantopay.cart"),
+                player.hasPermission("kantopay.gift"))) {
             return;
         }
         MenuGui gui = MenuGui.build(plugin, menu, catalog(), player);
@@ -150,46 +160,67 @@ final class ShopService {
     }
 
     private BedrockForms.MenuActions menuActions(final Player player, final ShopData.Menu currentMenu) {
+        final java.util.UUID playerId = player.getUniqueId();
+        final String parentId = currentMenu != null ? currentMenu.id : null;
         return new BedrockForms.MenuActions() {
             @Override
             public void buyProduct(ShopData.CatalogProduct cp, String variantId) {
-                plugin.syncFor(player, () -> {
-                    if (!player.isOnline()) return;
-                    if (!player.hasPermission("kantopay.buy")) {
-                        plugin.send(player, "no-permission", "&cYou don't have permission.");
+                Player online = Bukkit.getPlayer(playerId);
+                if (online == null || !online.isOnline()) return;
+                plugin.syncFor(online, () -> {
+                    if (!online.isOnline()) return;
+                    if (!online.hasPermission("kantopay.buy")) {
+                        plugin.send(online, "no-permission", "&cYou don't have permission.");
                         return;
                     }
                     if (variantId == null && !cp.variants.isEmpty()) {
-                        openVariantMenu(player, cp, currentMenu != null ? currentMenu.id : null);
+                        openVariantMenu(online, cp, parentId);
                     } else {
-                        startPurchase(player, cp.id, variantId);
+                        startPurchase(online, cp.id, variantId);
                     }
                 });
             }
 
             @Override
             public void openMenu(ShopData.Menu menu) {
-                plugin.syncFor(player, () -> {
-                    if (player.isOnline()) ShopService.this.openMenu(player, menu);
+                Player online = Bukkit.getPlayer(playerId);
+                if (online == null || !online.isOnline()) return;
+                plugin.syncFor(online, () -> {
+                    if (!online.isOnline()) return;
+                    if (!online.hasPermission("kantopay.buy")) {
+                        plugin.send(online, "no-permission", "&cYou don't have permission.");
+                        return;
+                    }
+                    ShopService.this.openMenu(online, menu);
                 });
             }
 
             @Override
             public void runAction(String action) {
-                plugin.syncFor(player, () -> {
-                    if (player.isOnline()) plugin.runSlotAction(player, action);
+                Player online = Bukkit.getPlayer(playerId);
+                if (online == null || !online.isOnline()) return;
+                plugin.syncFor(online, () -> {
+                    if (online.isOnline()) plugin.runSlotAction(online, action);
                 });
             }
 
             @Override
             public void runCommands(List<String> commands) {
-                runMenuCommands(player, commands);
+                Player online = Bukkit.getPlayer(playerId);
+                if (online == null || !online.isOnline()) return;
+                if (!online.hasPermission("kantopay.buy")) {
+                    plugin.send(online, "no-permission", "&cYou don't have permission.");
+                    return;
+                }
+                runMenuCommands(online, commands);
             }
 
             @Override
             public void reopenMenu(ShopData.Menu menu) {
-                plugin.syncFor(player, () -> {
-                    if (player.isOnline()) ShopService.this.openMenu(player, menu);
+                Player online = Bukkit.getPlayer(playerId);
+                if (online == null || !online.isOnline()) return;
+                plugin.syncFor(online, () -> {
+                    if (online.isOnline()) ShopService.this.openMenu(online, menu);
                 });
             }
         };
@@ -603,20 +634,45 @@ final class ShopService {
 
     void openCart(Player player) {
         if (player == null) return;
-        String uuid = player.getUniqueId().toString();
+        final java.util.UUID playerId = player.getUniqueId();
+        String uuid = playerId.toString();
         boolean opened = BedrockForms.openCart(plugin.core, player.getName(), uuid,
-                () -> plugin.syncFor(player, () -> {
-                    if (player.isOnline()) checkoutCart(player);
-                }),
-                () -> plugin.syncFor(player, () -> {
-                    if (!player.isOnline()) return;
-                    ShopData.Menu main = mainMenu(menus());
-                    if (main != null) openMenu(player, main);
-                    else listProducts(player);
-                }),
-                () -> plugin.syncFor(player, () -> {
-                    if (player.isOnline()) openGiftPicker(player, GiftPickerGui.Mode.CART, 0);
-                }));
+                () -> {
+                    Player online = Bukkit.getPlayer(playerId);
+                    if (online == null || !online.isOnline()) return;
+                    plugin.syncFor(online, () -> {
+                        if (!online.isOnline()) return;
+                        if (!online.hasPermission("kantopay.buy")) {
+                            plugin.send(online, "no-permission", "&cYou don't have permission.");
+                            return;
+                        }
+                        checkoutCart(online);
+                    });
+                },
+                () -> {
+                    Player online = Bukkit.getPlayer(playerId);
+                    if (online == null || !online.isOnline()) return;
+                    plugin.syncFor(online, () -> {
+                        if (!online.isOnline() || !online.hasPermission("kantopay.buy")) return;
+                        ShopData.Menu main = mainMenu(menus());
+                        if (main != null) openMenu(online, main);
+                        else listProducts(online);
+                    });
+                },
+                () -> {
+                    Player online = Bukkit.getPlayer(playerId);
+                    if (online == null || !online.isOnline()) return;
+                    plugin.syncFor(online, () -> {
+                        if (!online.isOnline()) return;
+                        if (!online.hasPermission("kantopay.gift")) {
+                            plugin.send(online, "no-permission", "&cYou don't have permission.");
+                            return;
+                        }
+                        openGiftPicker(online, GiftPickerGui.Mode.CART, 0);
+                    });
+                },
+                player.hasPermission("kantopay.buy"),
+                player.hasPermission("kantopay.gift"));
         if (opened) return;
         CartGui gui = CartGui.build(plugin, player);
         player.openInventory(gui.getInventory());

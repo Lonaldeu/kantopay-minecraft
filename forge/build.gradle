@@ -101,6 +101,7 @@ shadowJar {
     configurations = [project.configurations.shade]
     archiveClassifier = ''
     archiveFileName = "${variant}-Forge-${mc}.jar"
+    exclude 'META-INF/maven/**'
     relocate 'org.yaml.snakeyaml', 'dev.lonaldeo.kantopay.libs.yaml'
 }
 

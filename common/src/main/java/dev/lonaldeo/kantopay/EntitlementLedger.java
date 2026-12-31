@@ -49,13 +49,17 @@ final class EntitlementLedger {
     }
 
     private final KantoPayCore core;
+    private final Object ioLock = new Object();
     private final Map<String, List<Entry>> byPlayer = new LinkedHashMap<>();
+    private volatile boolean dirty = false;
+    private volatile boolean saveQueued = false;
 
     EntitlementLedger(KantoPayCore core) {
         this.core = core;
     }
 
-    synchronized void load() {
+    void load() {
+        if (!enabled()) return;
         File folder = core.platform.dataFolder();
         if (folder == null) return;
         File file = new File(folder, FILE_NAME);
@@ -63,35 +67,79 @@ final class EntitlementLedger {
         try {
             String raw = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
             Map<String, List<Entry>> loaded = PRETTY_GSON.fromJson(raw, STORAGE_TYPE);
-            byPlayer.clear();
-            if (loaded != null) {
-                for (Map.Entry<String, List<Entry>> e : loaded.entrySet()) {
-                    if (e.getKey() != null && e.getValue() != null) {
-                        byPlayer.put(e.getKey().toLowerCase(Locale.ROOT), new ArrayList<>(e.getValue()));
+            synchronized (this) {
+                byPlayer.clear();
+                if (loaded != null) {
+                    for (Map.Entry<String, List<Entry>> e : loaded.entrySet()) {
+                        if (e.getKey() != null && e.getValue() != null) {
+                            byPlayer.put(e.getKey().toLowerCase(Locale.ROOT), new ArrayList<>(e.getValue()));
+                        }
                     }
                 }
+                dirty = false;
             }
         } catch (Throwable t) {
             core.log().warning("Could not load " + FILE_NAME + ": " + t.getMessage());
         }
     }
 
-    synchronized void save() {
-        if (!enabled() && byPlayer.isEmpty()) return;
-        File folder = core.platform.dataFolder();
+    void save() {
+        if (!dirty) return;
+        final File folder = core.platform.dataFolder();
         if (folder == null) return;
-        try {
-            if (!folder.isDirectory()) Files.createDirectories(folder.toPath());
-            Path target = folder.toPath().resolve(FILE_NAME);
-            Path tmp = folder.toPath().resolve(FILE_NAME + ".tmp");
-            String json = PRETTY_GSON.toJson(byPlayer, STORAGE_TYPE);
-            Files.write(tmp, json.getBytes(StandardCharsets.UTF_8));
-            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (Throwable t) {
+        final String json;
+        synchronized (this) {
+            if (!dirty) return;
+            if (!enabled() && byPlayer.isEmpty()) {
+                dirty = false;
+                return;
+            }
+            json = PRETTY_GSON.toJson(byPlayer, STORAGE_TYPE);
+            dirty = false;
+        }
+        writeJson(folder, json);
+    }
+
+    private void scheduleSave() {
+        dirty = true;
+        if (!core.platform.isEnabled()) {
+            save();
+            return;
+        }
+        synchronized (this) {
+            if (saveQueued) return;
+            saveQueued = true;
+        }
+        core.platform.async(() -> {
+            synchronized (EntitlementLedger.this) {
+                saveQueued = false;
+            }
+            save();
+        });
+    }
+
+    private void writeJson(File folder, String json) {
+        synchronized (ioLock) {
+            Path tmp = null;
             try {
+                if (!folder.isDirectory()) Files.createDirectories(folder.toPath());
                 Path target = folder.toPath().resolve(FILE_NAME);
-                Files.write(target, PRETTY_GSON.toJson(byPlayer, STORAGE_TYPE).getBytes(StandardCharsets.UTF_8));
-            } catch (Throwable ignored) {
+                tmp = folder.toPath().resolve(FILE_NAME + ".tmp");
+                Files.write(tmp, json.getBytes(StandardCharsets.UTF_8));
+                try {
+                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } catch (Throwable t) {
+                if (tmp != null) {
+                    try {
+                        Files.deleteIfExists(tmp);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                dirty = true;
+                core.log().warning("Could not save " + FILE_NAME + ": " + t.getMessage());
             }
         }
     }
@@ -115,7 +163,7 @@ final class EntitlementLedger {
                 existing.transaction = transaction == null ? "" : transaction;
                 existing.rule = rule;
                 existing.recordedAt = Instant.now().toString();
-                save();
+                scheduleSave();
                 return;
             }
         }
@@ -127,7 +175,7 @@ final class EntitlementLedger {
         e.rule = rule;
         e.recordedAt = Instant.now().toString();
         list.add(e);
-        save();
+        scheduleSave();
     }
 
     synchronized void recordRevocation(String player, String rawCmd) {
@@ -137,7 +185,7 @@ final class EntitlementLedger {
         if (list == null || list.isEmpty()) return;
         if (pruneByRevoke(list, rawCmd, customRules()) > 0) {
             if (list.isEmpty()) byPlayer.remove(key);
-            save();
+            scheduleSave();
         }
     }
 
@@ -246,15 +294,36 @@ final class EntitlementLedger {
         }
 
         final int blockedCount = blocked;
+        replayChunk(valid, 0, 0, blockedCount, fromApi, reply);
+    }
+
+    private static final int REPLAY_CHUNK_SIZE = 10;
+
+    private void replayChunk(List<String> valid, int offset, int okSoFar, int blockedCount,
+                             boolean fromApi, Consumer<List<String>> reply) {
         core.platform.sync(() -> {
-            int ok = 0;
-            for (String cmd : valid) {
+            int ok = okSoFar;
+            int end = Math.min(valid.size(), offset + REPLAY_CHUNK_SIZE);
+            for (int i = offset; i < end; i++) {
+                String cmd = valid.get(i);
                 try {
-                    core.platform.dispatchConsole(cmd);
+                    boolean dispatched = core.platform.dispatchAsync(cmd, (success, err) -> {
+                        if (!success && err != null) {
+                            core.log().warning("Entitlement replay command failed: " + err);
+                        }
+                    });
+                    if (!dispatched) {
+                        core.platform.dispatchConsole(cmd);
+                    }
                     ok++;
                 } catch (Throwable t) {
                     core.log().warning("Entitlement replay command threw: " + t.getMessage());
                 }
+            }
+            if (end < valid.size() && core.platform.isEnabled()) {
+                final int nextOk = ok;
+                core.platform.syncLater(() -> replayChunk(valid, end, nextOk, blockedCount, fromApi, reply), 1L);
+                return;
             }
             List<String> done = new ArrayList<>();
             done.add("&aReplayed &f" + ok + "&a entitlement command(s)"
@@ -312,6 +381,9 @@ final class EntitlementLedger {
                 return "lp-group";
             }
             if ("permission".equals(p3) && ("set".equals(p4) || "settemp".equals(p4))) {
+                if (parts.length >= 7 && "false".equalsIgnoreCase(parts[6])) {
+                    return null;
+                }
                 return "lp-perm";
             }
         }
@@ -363,6 +435,40 @@ final class EntitlementLedger {
                             && gp[2].equalsIgnoreCase(user)
                             && gp[3].equalsIgnoreCase(kind)
                             && gp[5].equalsIgnoreCase(node)) {
+                        list.remove(i);
+                        removed++;
+                    }
+                }
+                return removed;
+            }
+        }
+
+        if (("pex".equals(root) || "permissionsex".equals(root))
+                && parts.length >= 4 && "user".equalsIgnoreCase(parts[1])) {
+            String user = parts[2];
+            String kind = parts[3].toLowerCase(Locale.ROOT);
+            if ("group".equals(kind) && parts.length >= 6 && "remove".equalsIgnoreCase(parts[4])) {
+                String group = parts[5];
+                for (int i = list.size() - 1; i >= 0; i--) {
+                    String[] gp = normalizeCommand(list.get(i).command).split("\\s+");
+                    if (gp.length >= 6 && "user".equalsIgnoreCase(gp[1])
+                            && gp[2].equalsIgnoreCase(user)
+                            && "group".equalsIgnoreCase(gp[3])
+                            && gp[5].equalsIgnoreCase(group)) {
+                        list.remove(i);
+                        removed++;
+                    }
+                }
+                return removed;
+            }
+            if ("remove".equals(kind) && parts.length >= 5) {
+                String node = parts[4];
+                for (int i = list.size() - 1; i >= 0; i--) {
+                    String[] gp = normalizeCommand(list.get(i).command).split("\\s+");
+                    if (gp.length >= 5 && "user".equalsIgnoreCase(gp[1])
+                            && gp[2].equalsIgnoreCase(user)
+                            && "add".equalsIgnoreCase(gp[3])
+                            && gp[4].equalsIgnoreCase(node)) {
                         list.remove(i);
                         removed++;
                     }

@@ -17,7 +17,7 @@ class CommandHelpTest {
         assertEquals(Collections.emptyList(), CommandHelp.adminFirstArgs(false, false));
 
         List<String> itemOnly = CommandHelp.adminFirstArgs(false, true);
-        assertEquals(Arrays.asList("help", "item"), itemOnly);
+        assertEquals(Arrays.asList("help", "gui", "item"), itemOnly);
         assertFalse(itemOnly.contains("reload"));
         assertFalse(itemOnly.contains("setup"));
         assertFalse(itemOnly.contains("status"));

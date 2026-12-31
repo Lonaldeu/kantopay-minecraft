@@ -113,6 +113,7 @@ final class RewardStream {
         authStopped = false;
         epoch++;
         state = State.OFF;
+        lastEventId = "";
         Thread t = worker;
         worker = null;
         if (t != null) {
@@ -174,29 +175,41 @@ final class RewardStream {
                     conn.setRequestProperty("Last-Event-ID", lastEventId);
                 }
                 conn.setReadTimeout(READ_TIMEOUT_MS);
-                activeConn = conn;
-                if (!running || myEpoch != epoch || !core.platform.isEnabled()) {
-                    return;
+                synchronized (this) {
+                    if (!running || myEpoch != epoch || !core.platform.isEnabled()) {
+                        return;
+                    }
+                    activeConn = conn;
                 }
 
                 int code = conn.getResponseCode();
+                if (!isCurrent(myEpoch)) return;
                 if (code == 401) {
-                    lastError = "HTTP 401";
                     hadDisconnect = true;
-                    if (++authFails >= 2) {
-                        authStopped = true;
-                        running = false;
-                        state = State.OFF;
-                        return;
+                    boolean stoppedNow = false;
+                    synchronized (this) {
+                        if (!running || myEpoch != epoch || !core.platform.isEnabled()) return;
+                        lastError = "HTTP 401";
+                        if (++authFails >= 2) {
+                            authStopped = true;
+                            running = false;
+                            state = State.OFF;
+                            stoppedNow = true;
+                        } else {
+                            state = State.RECONNECTING;
+                        }
                     }
-                    state = State.RECONNECTING;
+                    if (stoppedNow) return;
                     if (!sleepQuiet(withJitter(backoff), myEpoch)) return;
                     backoff = Math.min(MAX_BACKOFF_MS, backoff * 2);
                     continue;
                 }
                 if (code == 403 || code == 404) {
-                    state = State.UNSUPPORTED;
-                    lastError = "HTTP " + code;
+                    synchronized (this) {
+                        if (!running || myEpoch != epoch || !core.platform.isEnabled()) return;
+                        state = State.UNSUPPORTED;
+                        lastError = "HTTP " + code;
+                    }
                     hadDisconnect = true;
                     unsupportedCount++;
                     long wait = unsupportedCount >= 3 ? UNSUPPORTED_COOLDOWN_MS : withJitter(backoff);
@@ -205,8 +218,11 @@ final class RewardStream {
                     continue;
                 }
                 if (code != 200) {
-                    state = State.RECONNECTING;
-                    lastError = "HTTP " + code;
+                    synchronized (this) {
+                        if (!running || myEpoch != epoch || !core.platform.isEnabled()) return;
+                        state = State.RECONNECTING;
+                        lastError = "HTTP " + code;
+                    }
                     hadDisconnect = true;
                     long retryAfter = KantoPayApi.retryAfterMs(conn.getHeaderField("Retry-After"));
                     long wait = retryAfter > 0 ? retryAfter : withJitter(backoff);
@@ -221,31 +237,40 @@ final class RewardStream {
                 authFails = 0;
                 unsupportedCount = 0;
                 openedAt = System.currentTimeMillis();
-                state = State.CONNECTED;
-                lastError = "";
-                lastConnectedAt = openedAt;
+                synchronized (this) {
+                    if (!running || myEpoch != epoch || !core.platform.isEnabled()) return;
+                    state = State.CONNECTED;
+                    lastError = "";
+                    lastConnectedAt = openedAt;
+                }
                 if (hadDisconnect) {
                     hadDisconnect = false;
                     core.poller.wakeNow();
                 }
                 readEvents(conn.getInputStream(), myEpoch);
                 hadDisconnect = true;
-                if (running && myEpoch == epoch && core.platform.isEnabled()) {
-                    state = State.RECONNECTING;
+                synchronized (this) {
+                    if (running && myEpoch == epoch && core.platform.isEnabled()) {
+                        state = State.RECONNECTING;
+                    }
                 }
             } catch (Throwable t) {
                 hadDisconnect = true;
-                if (!running || myEpoch != epoch || !core.platform.isEnabled()) {
-                    return;
+                synchronized (this) {
+                    if (!running || myEpoch != epoch || !core.platform.isEnabled()) {
+                        return;
+                    }
+                    state = State.RECONNECTING;
+                    lastError = t.getClass().getSimpleName();
                 }
-                state = State.RECONNECTING;
-                lastError = t.getClass().getSimpleName();
                 if (core.debug()) {
                     core.log().fine("SSE /rewards/stream closed (" + t.getMessage() + "); reconnecting.");
                 }
             } finally {
-                if (activeConn == conn) {
-                    activeConn = null;
+                synchronized (this) {
+                    if (activeConn == conn) {
+                        activeConn = null;
+                    }
                 }
                 if (conn != null) {
                     try {
@@ -265,6 +290,10 @@ final class RewardStream {
         }
     }
 
+    private boolean isCurrent(int myEpoch) {
+        return running && myEpoch == epoch && core.platform.isEnabled();
+    }
+
     private void readEvents(InputStream stream, int myEpoch) throws Exception {
         if (stream == null) return;
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
@@ -272,13 +301,18 @@ final class RewardStream {
             StringBuilder data = new StringBuilder();
             boolean overflow = false;
             String line;
-            while (running && myEpoch == epoch && core.platform.isEnabled() && (line = reader.readLine()) != null) {
+            while (isCurrent(myEpoch) && (line = reader.readLine()) != null) {
+                if (!isCurrent(myEpoch)) return;
                 if (line.isEmpty()) {
                     if (!overflow && (!eventName.isEmpty() || data.length() > 0)) {
                         dispatchFrame(eventName, data.toString());
                     }
                     eventName = "";
-                    data.setLength(0);
+                    if (data.capacity() > 8192) {
+                        data = new StringBuilder();
+                    } else {
+                        data.setLength(0);
+                    }
                     overflow = false;
                 } else if (line.startsWith(":")) {
                     // Comment/keepalive frame.
@@ -301,7 +335,7 @@ final class RewardStream {
                     if (piece.startsWith(" ")) piece = piece.substring(1);
                     if (data.length() + piece.length() + 1 > MAX_FRAME_DATA_BYTES) {
                         overflow = true;
-                        data.setLength(0);
+                        data = new StringBuilder();
                         core.log().warning("Dropping oversized SSE frame (>256 KiB).");
                         continue;
                     }
@@ -309,7 +343,7 @@ final class RewardStream {
                     data.append(piece);
                 }
             }
-            if (!overflow && (!eventName.isEmpty() || data.length() > 0) && running && myEpoch == epoch) {
+            if (!overflow && (!eventName.isEmpty() || data.length() > 0) && isCurrent(myEpoch)) {
                 dispatchFrame(eventName, data.toString());
             }
         }

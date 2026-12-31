@@ -78,12 +78,34 @@ final class DeliveryPoller {
     private final Map<String, Set<String>> toldWaiting = new ConcurrentHashMap<>();
     private final Set<String> inFlightDispatches = ConcurrentHashMap.newKeySet();
     private final Map<String, Integer> reservedSlots = new HashMap<>();
+    private final Map<String, java.util.ArrayDeque<AsyncSlotRequest>> asyncSlotQueues = new HashMap<>();
+    private final Set<String> asyncSlotActive = new java.util.HashSet<>();
     private Batch asyncBatch = new Batch();
     private boolean asyncAnnounceScheduled = false;
+    private volatile Platform.Task joinPollTask;
+    private volatile Platform.Task wakePendingTask;
+    private volatile Platform.Task wakeRevokeTask;
+    private volatile Platform.Task asyncAnnounceTask;
 
     // Coalesced player-join polls so reconnect storms fire one /rewards/pending instead of N.
     private final Set<String> pendingJoinPlayers = new LinkedHashSet<>();
     private boolean joinPollScheduled = false;
+
+    private static final class AsyncSlotRequest {
+        final Delivery delivery;
+        final String run;
+        final boolean debug;
+        final int epoch;
+        final String slotKey;
+
+        AsyncSlotRequest(Delivery delivery, String run, boolean debug, int epoch, String slotKey) {
+            this.delivery = delivery;
+            this.run = run;
+            this.debug = debug;
+            this.epoch = epoch;
+            this.slotKey = slotKey;
+        }
+    }
 
     // Serializes the check-then-record window in processChunk. Uncontended on a server
     // (everything runs on the main thread); load-bearing on a proxy, where two overlapping
@@ -214,11 +236,36 @@ final class DeliveryPoller {
             t.cancel();
             pollTask = null;
         }
+        Platform.Task jt = joinPollTask;
+        if (jt != null) {
+            jt.cancel();
+            joinPollTask = null;
+        }
+        Platform.Task wpt = wakePendingTask;
+        if (wpt != null) {
+            wpt.cancel();
+            wakePendingTask = null;
+        }
+        Platform.Task wrt = wakeRevokeTask;
+        if (wrt != null) {
+            wrt.cancel();
+            wakeRevokeTask = null;
+        }
+        Platform.Task aat = asyncAnnounceTask;
+        if (aat != null) {
+            aat.cancel();
+            asyncAnnounceTask = null;
+        }
         synchronized (dispatchLock) {
             reservedSlots.clear();
+            asyncSlotQueues.clear();
+            asyncSlotActive.clear();
+            inFlightDispatches.clear();
             asyncBatch = new Batch();
             asyncAnnounceScheduled = false;
         }
+        toldWaiting.clear();
+        warnedUnrunnable.clear();
         synchronized (pendingJoinPlayers) {
             pendingJoinPlayers.clear();
             joinPollScheduled = false;
@@ -232,7 +279,7 @@ final class DeliveryPoller {
      */
     void scheduleJoinPoll(String playerName) {
         if (!running || suspended || playerName == null || playerName.isEmpty()
-                || core.api.keyDiagnosis() != null) {
+                || core.api.keyDiagnosis() != null || System.currentTimeMillis() < backoffUntilMs) {
             return;
         }
         boolean schedule;
@@ -242,7 +289,7 @@ final class DeliveryPoller {
             if (schedule) joinPollScheduled = true;
         }
         if (schedule) {
-            core.platform.asyncLater(this::flushJoinPolls, JOIN_POLL_DELAY_TICKS);
+            joinPollTask = core.platform.asyncLater(this::flushJoinPolls, JOIN_POLL_DELAY_TICKS);
         }
     }
 
@@ -250,11 +297,12 @@ final class DeliveryPoller {
         List<String> drained;
         synchronized (pendingJoinPlayers) {
             joinPollScheduled = false;
+            joinPollTask = null;
             if (pendingJoinPlayers.isEmpty()) return;
             drained = new ArrayList<>(pendingJoinPlayers);
             pendingJoinPlayers.clear();
         }
-        if (!running || suspended || !core.platform.isEnabled()) return;
+        if (!running || suspended || !core.platform.isEnabled() || System.currentTimeMillis() < backoffUntilMs) return;
         for (String name : drained) {
             toldWaiting.remove(name.toLowerCase(Locale.ROOT));
         }
@@ -285,11 +333,12 @@ final class DeliveryPoller {
      * pending deliveries. Debounces rapid bursts by ~250ms and runs an off-thread pending poll.
      */
     void wakePendingNow() {
-        if (!running || suspended || !core.platform.isEnabled()) return;
+        if (!running || suspended || !core.platform.isEnabled() || System.currentTimeMillis() < backoffUntilMs) return;
         if (!wakePending.compareAndSet(false, true)) return;
-        core.platform.asyncLater(() -> {
+        wakePendingTask = core.platform.asyncLater(() -> {
             wakePending.set(false);
-            if (running && !suspended && core.platform.isEnabled()) {
+            wakePendingTask = null;
+            if (running && !suspended && core.platform.isEnabled() && System.currentTimeMillis() >= backoffUntilMs) {
                 pollPendingOnly();
             }
         }, 5L);
@@ -300,12 +349,13 @@ final class DeliveryPoller {
      * {@code kind: "revoke"}. Debounces rapid bursts by ~250ms and polls revocations only.
      */
     void wakeRevocationsNow() {
-        if (!running || suspended || !core.platform.isEnabled()) return;
+        if (!running || suspended || !core.platform.isEnabled() || System.currentTimeMillis() < backoffUntilMs) return;
         revocationsDueMs = 0L;
         if (!wakeRevoke.compareAndSet(false, true)) return;
-        core.platform.asyncLater(() -> {
+        wakeRevokeTask = core.platform.asyncLater(() -> {
             wakeRevoke.set(false);
-            if (running && !suspended && core.platform.isEnabled()) {
+            wakeRevokeTask = null;
+            if (running && !suspended && core.platform.isEnabled() && System.currentTimeMillis() >= backoffUntilMs) {
                 pollRevocationsOnly();
             }
         }, 5L);
@@ -481,17 +531,21 @@ final class DeliveryPoller {
 
     private List<Delivery> pollInternal(String playerFilter, boolean includeRevocations) {
         if (!running || suspended) return null;
+        final int epoch = pollEpoch.get();
+        final boolean scoped = playerFilter != null && !playerFilter.isEmpty();
 
         final boolean debug = core.debug();
         KantoPayApi.Diagnosis keyIssue = core.api.keyDiagnosis();
         if (keyIssue != null) {
-            lastPollStatus = "No usable API key";
+            if (!scoped) {
+                lastPollStatus = "No usable API key";
+            }
             core.setConnected(false);
             lastDiagnosis = keyIssue;
             core.report(keyIssue);
             return null;
         }
-        if (playerFilter != null) {
+        if (scoped) {
             toldWaiting.remove(playerFilter.toLowerCase(Locale.ROOT));
         }
 
@@ -505,7 +559,7 @@ final class DeliveryPoller {
         boolean useSync = shouldUseSync(playerFilter, includeRevocations, syncSupported);
         String path = useSync
                 ? "/rewards/sync"
-                : (playerFilter != null && !playerFilter.isEmpty()
+                : (scoped
                         ? "/rewards/pending?player=" + KantoPayApi.enc(playerFilter)
                         : "/rewards/pending");
         try {
@@ -523,26 +577,26 @@ final class DeliveryPoller {
                 conn = core.api.open(path, "GET");
                 responseCode = conn.getResponseCode();
             }
+            if (epoch != pollEpoch.get() || !running || !core.platform.isEnabled()) {
+                return null;
+            }
             lastPollTime = System.currentTimeMillis();
 
             if (responseCode == 401) {
-                lastPollStatus = "HTTP 401";
+                if (!scoped) lastPollStatus = "HTTP 401";
                 lastDiagnosis = core.api.diagnose(401, KantoPayApi.errorBody(conn),
                         "GET", path, KantoPayApi.reqId(conn));
                 core.setConnected(false);
                 core.report(lastDiagnosis);
                 if (consecutive401s.incrementAndGet() >= 2) {
-                    // Two 401s in a row -> the key really is bad. Suspend.
                     suspendForBadKey();
                 } else {
-                    // A single 401 may be a transient gateway/auth blip. Back off briefly
-                    // and retry; a real bad key 401s again and suspends.
                     backoffUntilMs = System.currentTimeMillis() + POLL_INTERVAL_MS;
                 }
                 return null;
             }
             if (responseCode != 200) {
-                lastPollStatus = "HTTP " + responseCode;
+                if (!scoped) lastPollStatus = "HTTP " + responseCode;
                 lastDiagnosis = core.api.diagnose(responseCode, KantoPayApi.errorBody(conn),
                         "GET", path, KantoPayApi.reqId(conn));
                 core.report(lastDiagnosis);
@@ -552,18 +606,23 @@ final class DeliveryPoller {
 
             recordSuccess();
             String body = KantoPayApi.readStream(conn, conn.getInputStream());
+            if (epoch != pollEpoch.get() || !running || !core.platform.isEnabled()) {
+                return null;
+            }
             if (debug) {
                 core.log().info("[Poll] Response: " + body);
             }
 
             JsonObject json = core.gson().fromJson(body, JsonObject.class);
             core.recordServerWarning(json);
-            updateNextCheck(json); // honor server-dictated cadence even on empty responses
+            if (!scoped) {
+                updateNextCheck(json);
+            }
             final List<Delivery> pending = rows(json, "deliveries", false);
-            lastPollCount = pending.size();
+            if (!scoped) {
+                lastPollCount = pending.size();
+            }
 
-            // Removals ride on the scheduled poll only: /rewards/sync returns both feeds in one
-            // round-trip; older APIs fall back to /rewards/revocations.
             final List<Delivery> removals;
             if (useSync) {
                 List<Delivery> syncRemovals = rows(json, "revocations", true);
@@ -580,36 +639,35 @@ final class DeliveryPoller {
             } else {
                 removals = Collections.emptyList();
             }
-            lastPollStatus = "OK (" + pending.size() + ")"
-                    + (removals.isEmpty() ? "" : " + " + removals.size() + " removal(s)");
+            if (epoch != pollEpoch.get() || !running || !core.platform.isEnabled()) {
+                return null;
+            }
+            if (!scoped) {
+                lastPollStatus = "OK (" + pending.size() + ")"
+                        + (removals.isEmpty() ? "" : " + " + removals.size() + " removal(s)");
+            }
             if (pending.isEmpty() && removals.isEmpty()) return pending;
 
-            // Respect sort_order so a link's commands run in sequence.
             pending.sort((a, b) -> Integer.compare(a.sortOrder, b.sortOrder));
             if (debug) {
                 core.log().info("Fetched " + pending.size() + " pending delivery(s), "
                         + removals.size() + " removal(s).");
             }
-            // Removals first, in the order the API listed them: an old rank comes off before
-            // a new one goes on, never after it.
             final List<Delivery> run = new ArrayList<>(removals);
             run.addAll(pending);
 
-            // Execute on the game thread (server commands aren't thread-safe), in chunks
-            // across ticks so a large backlog can't freeze one tick. The epoch lets a
-            // /kantopay reload abandon an in-flight backlog rather than run it on stale
-            // config.
             final CommandSafety.Guard guard = CommandSafety.Guard.of(core.config());
-            final int epoch = pollEpoch.get();
             final Batch batch = new Batch();
             core.platform.sync(() -> processChunk(run, 0, guard, debug, epoch, batch));
             return pending;
 
         } catch (Exception e) {
-            lastPollStatus = "Error";
-            lastDiagnosis = core.api.diagnoseError(e, "GET", path);
-            core.report(lastDiagnosis);
-            handleFailure(0L);
+            if (epoch == pollEpoch.get() && running) {
+                if (!scoped) lastPollStatus = "Error";
+                lastDiagnosis = core.api.diagnoseError(e, "GET", path);
+                core.report(lastDiagnosis);
+                handleFailure(0L);
+            }
             return null;
         } finally {
             if (conn != null) conn.disconnect();
@@ -696,6 +754,9 @@ final class DeliveryPoller {
     // persists and acknowledges the ids it ran.
     private void processChunk(List<Delivery> pending, int start, CommandSafety.Guard guard,
                               boolean debug, int epoch, Batch batch) {
+        if (!running || suspended || !core.platform.isEnabled() || epoch != pollEpoch.get()) {
+            return;
+        }
         final int end;
         synchronized (dispatchLock) {
             end = dispatchChunk(pending, start, guard, debug, epoch, batch);
@@ -711,37 +772,55 @@ final class DeliveryPoller {
     }
 
     /**
-     * Replaces whitespace-delimited argument tokens equal (case-insensitively) to {@code oldPlayer}
-     * with {@code newPlayer}, never altering the command root (index 0) and never doing blind
-     * substring replacement inside unrelated words.
+     * Replaces argument tokens equal (case-insensitively) to {@code oldPlayer} with
+     * {@code newPlayer}, using exact player-argument positions for known permission/item
+     * commands so usernames matching keywords like "user" or "item" never corrupt syntax.
      */
     static String rewritePlayerToken(String command, String oldPlayer, String newPlayer) {
         if (command == null || oldPlayer == null || newPlayer == null
                 || oldPlayer.isEmpty() || newPlayer.isEmpty() || oldPlayer.equals(newPlayer)) {
             return command;
         }
-        StringBuilder out = new StringBuilder(command.length() + 8);
+        List<int[]> spans = new ArrayList<>();
         int n = command.length();
         int i = 0;
-        int tokenIndex = 0;
         while (i < n) {
-            if (Character.isWhitespace(command.charAt(i))) {
-                out.append(command.charAt(i));
-                i++;
-                continue;
-            }
+            while (i < n && Character.isWhitespace(command.charAt(i))) i++;
+            if (i >= n) break;
             int start = i;
-            while (i < n && !Character.isWhitespace(command.charAt(i))) {
-                i++;
-            }
-            String tok = command.substring(start, i);
-            if (tokenIndex > 0 && tok.equalsIgnoreCase(oldPlayer)) {
-                out.append(newPlayer);
-            } else {
-                out.append(tok);
-            }
-            tokenIndex++;
+            while (i < n && !Character.isWhitespace(command.charAt(i))) i++;
+            spans.add(new int[]{start, i});
         }
+        if (spans.size() < 2) return command;
+        String root = CommandSafety.normalizeRoot(command.substring(spans.get(0)[0], spans.get(0)[1]));
+        int onlyIndex = -1;
+        if (("lp".equals(root) || "luckperms".equals(root) || "lpb".equals(root) || "lpv".equals(root)
+                || "pex".equals(root) || "permissionsex".equals(root))
+                && spans.size() >= 3
+                && "user".equalsIgnoreCase(command.substring(spans.get(1)[0], spans.get(1)[1]))) {
+            onlyIndex = 2;
+        } else if (("kantopay".equals(root) || "kp".equals(root))
+                && spans.size() >= 5
+                && "item".equalsIgnoreCase(command.substring(spans.get(1)[0], spans.get(1)[1]))
+                && "give".equalsIgnoreCase(command.substring(spans.get(2)[0], spans.get(2)[1]))) {
+            onlyIndex = 4;
+        } else if ("give".equals(root)) {
+            onlyIndex = 1;
+        }
+        StringBuilder out = new StringBuilder(command.length() + 8);
+        int cursor = 0;
+        for (int idx = 0; idx < spans.size(); idx++) {
+            int start = spans.get(idx)[0];
+            int end = spans.get(idx)[1];
+            out.append(command, cursor, start);
+            String tok = command.substring(start, end);
+            boolean replace = idx > 0
+                    && (onlyIndex < 0 || idx == onlyIndex)
+                    && tok.equalsIgnoreCase(oldPlayer);
+            out.append(replace ? newPlayer : tok);
+            cursor = end;
+        }
+        out.append(command, cursor, n);
         return out.toString();
     }
 
@@ -846,10 +925,12 @@ final class DeliveryPoller {
                     continue;
                 }
                 final String slotKey = d.player == null ? "" : d.player.toLowerCase(Locale.ROOT);
-                final Delivery fd = d;
-                final String frun = run;
-                reservedSlots.put(slotKey, reservedSlots.getOrDefault(slotKey, 0) + d.requiredFreeSlots);
-                platform.checkSlots(fd.player, free -> onAsyncSlotsChecked(fd, frun, free, debug, epoch, slotKey));
+                AsyncSlotRequest req = new AsyncSlotRequest(d, run, debug, epoch, slotKey);
+                if (asyncSlotActive.add(slotKey)) {
+                    platform.checkSlots(req.delivery.player, free -> onAsyncSlotsChecked(req, free));
+                } else {
+                    asyncSlotQueues.computeIfAbsent(slotKey, k -> new java.util.ArrayDeque<>()).addLast(req);
+                }
                 continue;
             }
 
@@ -896,16 +977,19 @@ final class DeliveryPoller {
         return end;
     }
 
-    private void onAsyncSlotsChecked(Delivery d, String run, int free, boolean debug, int epoch, String slotKey) {
+    private void onAsyncSlotsChecked(AsyncSlotRequest req, int free) {
+        final Delivery d = req.delivery;
+        final String run = req.run;
+        final boolean debug = req.debug;
+        final int epoch = req.epoch;
+        final String slotKey = req.slotKey;
         Platform platform = core.platform;
         if (!running || suspended || !platform.isEnabled() || epoch != pollEpoch.get()) {
-            releaseReservedSlots(d, slotKey);
-            inFlightDispatches.remove(d.id);
+            finishAsyncSlotRequest(d.id, slotKey, false);
             return;
         }
         if (free < 0) {
-            releaseReservedSlots(d, slotKey);
-            inFlightDispatches.remove(d.id);
+            finishAsyncSlotRequest(d.id, slotKey, true);
             if (addBounded(warnedUnrunnable, d.id)) {
                 core.log().warning("Delivery " + d.id + " (" + d.label() + ") needs " + d.requiredFreeSlots
                         + " free inventory slot(s), which could not be checked right now.");
@@ -914,13 +998,14 @@ final class DeliveryPoller {
         }
         final int effectiveFree;
         synchronized (dispatchLock) {
-            int curReserved = reservedSlots.getOrDefault(slotKey, d.requiredFreeSlots);
-            int otherReserved = Math.max(0, curReserved - d.requiredFreeSlots);
-            effectiveFree = free - otherReserved;
+            int curReserved = reservedSlots.getOrDefault(slotKey, 0);
+            effectiveFree = free - curReserved;
+            if (effectiveFree >= d.requiredFreeSlots) {
+                reservedSlots.put(slotKey, curReserved + d.requiredFreeSlots);
+            }
         }
         if (effectiveFree < d.requiredFreeSlots) {
-            releaseReservedSlots(d, slotKey);
-            inFlightDispatches.remove(d.id);
+            finishAsyncSlotRequest(d.id, slotKey, true);
             if (debug) {
                 core.log().info("Delivery " + d.id + " held (needs " + d.requiredFreeSlots
                         + " free slot(s), player has " + Math.max(0, effectiveFree) + "); leaving pending.");
@@ -942,15 +1027,17 @@ final class DeliveryPoller {
         platform.sync(() -> {
             if (!running || suspended || !platform.isEnabled() || epoch != pollEpoch.get()) {
                 releaseReservedSlots(d, slotKey);
-                inFlightDispatches.remove(d.id);
+                finishAsyncSlotRequest(d.id, slotKey, false);
                 return;
             }
             synchronized (dispatchLock) {
                 if (core.acks.alreadyHandled(d.id) || d.heldBeforeSlots(platform) != null) {
                     releaseReservedSlots(d, slotKey);
                     inFlightDispatches.remove(d.id);
+                    startNextAsyncSlotLocked(slotKey);
                     return;
                 }
+                asyncBatch.waitingFree.put(d.player, Math.max(0, effectiveFree));
                 if (executeDispatch(d, run, debug, asyncBatch, platform, slotKey)) {
                     core.acks.save();
                     if (platform.isEnabled()) {
@@ -958,8 +1045,41 @@ final class DeliveryPoller {
                     }
                     scheduleAsyncAnnounceLocked();
                 }
+                startNextAsyncSlotLocked(slotKey);
             }
         });
+    }
+
+    private void finishAsyncSlotRequest(String deliveryId, String slotKey, boolean continueQueue) {
+        synchronized (dispatchLock) {
+            inFlightDispatches.remove(deliveryId);
+            if (continueQueue) {
+                startNextAsyncSlotLocked(slotKey);
+            } else {
+                asyncSlotActive.remove(slotKey);
+                java.util.ArrayDeque<AsyncSlotRequest> q = asyncSlotQueues.remove(slotKey);
+                if (q != null) {
+                    for (AsyncSlotRequest r : q) inFlightDispatches.remove(r.delivery.id);
+                }
+            }
+        }
+    }
+
+    private void startNextAsyncSlotLocked(String slotKey) {
+        java.util.ArrayDeque<AsyncSlotRequest> q = asyncSlotQueues.get(slotKey);
+        if (q == null || q.isEmpty()) {
+            asyncSlotQueues.remove(slotKey);
+            asyncSlotActive.remove(slotKey);
+            return;
+        }
+        AsyncSlotRequest next = q.pollFirst();
+        if (q.isEmpty()) asyncSlotQueues.remove(slotKey);
+        if (!running || suspended || !core.platform.isEnabled() || next.epoch != pollEpoch.get()) {
+            inFlightDispatches.remove(next.delivery.id);
+            startNextAsyncSlotLocked(slotKey);
+            return;
+        }
+        core.platform.checkSlots(next.delivery.player, free -> onAsyncSlotsChecked(next, free));
     }
 
     private void releaseReservedSlots(Delivery d, String slotKey) {
@@ -973,16 +1093,19 @@ final class DeliveryPoller {
     }
 
     private void scheduleAsyncAnnounceLocked() {
-        if (asyncAnnounceScheduled) return;
+        if (asyncAnnounceScheduled || !core.platform.isEnabled()) return;
         asyncAnnounceScheduled = true;
-        core.platform.syncLater(() -> {
-            Batch ready;
-            synchronized (dispatchLock) {
-                asyncAnnounceScheduled = false;
-                ready = asyncBatch;
-                asyncBatch = new Batch();
-            }
-            announce(ready);
+        asyncAnnounceTask = core.platform.asyncLater(() -> {
+            core.platform.sync(() -> {
+                Batch ready;
+                synchronized (dispatchLock) {
+                    asyncAnnounceScheduled = false;
+                    asyncAnnounceTask = null;
+                    ready = asyncBatch;
+                    asyncBatch = new Batch();
+                }
+                announce(ready);
+            });
         }, 2L);
     }
 
@@ -998,24 +1121,38 @@ final class DeliveryPoller {
         inFlightDispatches.add(d.id);
         dispatching.set(d);
         try {
-            boolean handedOff = platform.dispatchAsync(run, (ok, err) -> platform.sync(() -> {
+            boolean handedOff = platform.dispatchAsync(run, (ok, err) -> {
                 AckStore.Result asyncResult = ok
                         ? new AckStore.Result(d.id, true, null, playerOnlineAtDispatch)
                         : new AckStore.Result(d.id, false, (err == null || err.isEmpty()) ? "async dispatch failed" : err, playerOnlineAtDispatch);
+                // Always persist the outcome even if the plugin disabled while dispatch was in flight,
+                // so the reward is never re-delivered on next startup.
                 synchronized (dispatchLock) {
                     releaseReservedSlots(d, slotKey);
                     inFlightDispatches.remove(d.id);
                     recordDispatchOutcomeLocked(d, run, asyncResult, asyncBatch, platform);
                     core.acks.save();
-                    if (platform.isEnabled()) {
-                        platform.async(core.acks::flush);
-                    }
-                    scheduleAsyncAnnounceLocked();
                 }
-            }));
+                if (platform.isEnabled()) {
+                    platform.async(core.acks::flush);
+                    platform.sync(() -> {
+                        synchronized (dispatchLock) {
+                            scheduleAsyncAnnounceLocked();
+                        }
+                    });
+                }
+            });
             if (handedOff) {
-                return false; // Recorded, saved, flushed, and announced when async callback completes.
+                return false;
             }
+        } catch (Throwable ex) {
+            core.log().warning("Async dispatch threw for " + kind(d) + " " + d.id + ": " + ex.getMessage(), ex);
+            releaseReservedSlots(d, slotKey);
+            inFlightDispatches.remove(d.id);
+            AckStore.Result fail = new AckStore.Result(d.id, false,
+                    ex.getClass().getSimpleName() + ": " + ex.getMessage(), playerOnlineAtDispatch);
+            recordDispatchOutcomeLocked(d, run, fail, batch, platform);
+            return true;
         } finally {
             dispatching.remove();
         }
@@ -1159,7 +1296,9 @@ final class DeliveryPoller {
     private void announce(Batch batch) {
         for (String buyer : batch.rewardCounts.keySet()) {
             core.platform.dismissQrMap(buyer);
-            core.platform.async(() -> core.stats.fetchPlayer(buyer));
+            if (buyer != null && core.platform.isOnline(buyer)) {
+                core.platform.async(() -> core.stats.fetchPlayer(buyer));
+            }
         }
         Platform.Config cfg = core.config();
         String msgTemplate = cfg.getString("reward-message", "");
@@ -1180,9 +1319,11 @@ final class DeliveryPoller {
                 "&eYour purchase is waiting: make {slots} free inventory slot(s) (you have {free}) and it arrives automatically.");
         if (waiting != null && !waiting.isEmpty()) {
             for (String player : batch.waitingNews) {
+                Integer measured = batch.waitingFree.get(player);
+                int free = measured != null ? measured : Math.max(0, core.platform.freeSlots(player));
                 String msg = Chat.fmt(waiting,
                         "{slots}", String.valueOf(batch.waitingSlots.get(player)),
-                        "{free}", String.valueOf(Math.max(0, core.platform.freeSlots(player))));
+                        "{free}", String.valueOf(free));
                 core.platform.sendClickableCommand(player, msg, "/kpbuy claim",
                         "&aClick after freeing inventory slots to claim now");
             }
@@ -1253,6 +1394,7 @@ final class DeliveryPoller {
         // Held for inventory space: the slots each player's held deliveries need in total, and
         // the players with at least one they have not been told about yet.
         final Map<String, Integer> waitingSlots = new HashMap<>();
+        final Map<String, Integer> waitingFree = new HashMap<>();
         final Set<String> waitingNews = new LinkedHashSet<>();
     }
 }

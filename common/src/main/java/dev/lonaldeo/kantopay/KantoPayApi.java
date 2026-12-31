@@ -309,8 +309,9 @@ final class KantoPayApi {
             }
             int code = conn.getResponseCode();
             boolean ok = code >= 200 && code < 300;
-            String body = code == 304 ? "" : readStream(conn, ok ? conn.getInputStream()
-                    : (conn.getErrorStream() != null ? conn.getErrorStream() : conn.getInputStream()));
+            String body = (code == 204 || code == 205 || code == 304)
+                    ? ""
+                    : readStream(conn, ok ? conn.getInputStream() : conn.getErrorStream());
             return new Response(code, body, reqId(conn), null,
                     conn.getHeaderField("ETag"), retryAfterMs(conn.getHeaderField("Retry-After")));
         } catch (Exception e) {
@@ -333,11 +334,26 @@ final class KantoPayApi {
         if (conn != null) {
             String enc = conn.getContentEncoding();
             if (enc != null && enc.toLowerCase(java.util.Locale.ROOT).contains("gzip")) {
-                effective = new GZIPInputStream(stream);
+                try {
+                    effective = new GZIPInputStream(stream);
+                } catch (Exception e) {
+                    try {
+                        stream.close();
+                    } catch (Exception ignored) {
+                    }
+                    throw e;
+                }
+            }
+        }
+        int initialSize = 4096;
+        if (conn != null) {
+            int cl = conn.getContentLength();
+            if (cl > 0) {
+                initialSize = Math.max(2048, Math.min(cl, 65536));
             }
         }
         try (InputStream in = effective) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            ByteArrayOutputStream out = new ByteArrayOutputStream(initialSize);
             byte[] buf = new byte[8192];
             int total = 0;
             int n;
@@ -348,14 +364,14 @@ final class KantoPayApi {
                 }
                 out.write(buf, 0, n);
             }
-            return new String(out.toByteArray(), StandardCharsets.UTF_8).trim();
+            return out.toString(StandardCharsets.UTF_8.name()).trim();
         }
     }
 
-    // The body of a failed response, whichever stream carries it. Never throws.
+    // The body of a failed response, if the server sent one. Never throws.
     static String errorBody(HttpURLConnection conn) {
         try {
-            return readStream(conn, conn.getErrorStream() != null ? conn.getErrorStream() : conn.getInputStream());
+            return readStream(conn, conn.getErrorStream());
         } catch (Exception e) {
             return "";
         }
@@ -617,7 +633,7 @@ final class KantoPayApi {
     }
 
     static String optString(JsonObject o, String key, String def) {
-        return o != null && o.has(key) && !o.get(key).isJsonNull() ? o.get(key).getAsString() : def;
+        return o != null && o.has(key) && o.get(key).isJsonPrimitive() ? o.get(key).getAsString() : def;
     }
 
     static int optInt(JsonObject o, String key, int def) {

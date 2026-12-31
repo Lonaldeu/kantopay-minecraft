@@ -1,11 +1,12 @@
 modLoader="javafml"
 loaderVersion="[1,)"
-license="All Rights Reserved"
+license="GPL-3.0"
 
 [[mods]]
 modId="kantopay"
-version="3.13.0"
+version="3.14.0"
 displayName="KantoPay"
+displayTest="IGNORE_SERVER_VERSION"
 authors="lonaldeo"
 description='''KantoPay store deliveries, chest-menu shop, QR Ph checkout, status and redeliver on a NeoForge server.'''
 

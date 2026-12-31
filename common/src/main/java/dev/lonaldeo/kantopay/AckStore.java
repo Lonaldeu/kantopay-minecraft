@@ -77,7 +77,9 @@ final class AckStore {
             }));
 
     private final KantoPayCore core;
-    private File stateFile;
+    private final Object ioLock = new Object();
+    private volatile boolean dirty = false;
+    private volatile File stateFile;
 
     interface Sender {
         KantoPayApi.Response send(String jsonBody);
@@ -113,6 +115,7 @@ final class AckStore {
     // and at worst re-delivers one batch.
     void record(Result r) {
         pendingAcks.put(r.id, r);
+        dirty = true;
     }
 
     // Acknowledgment (with retry)
@@ -131,8 +134,9 @@ final class AckStore {
                 }
                 int code = conn.getResponseCode();
                 boolean ok = code >= 200 && code < 300;
-                String body = KantoPayApi.readStream(conn, ok ? conn.getInputStream()
-                        : (conn.getErrorStream() != null ? conn.getErrorStream() : conn.getInputStream()));
+                String body = (code == 204 || code == 205 || code == 304)
+                        ? ""
+                        : KantoPayApi.readStream(conn, ok ? conn.getInputStream() : conn.getErrorStream());
                 return new KantoPayApi.Response(code, body, KantoPayApi.reqId(conn));
             } catch (Exception e) {
                 return new KantoPayApi.Response(-1, e.getMessage(), "", e);
@@ -210,13 +214,25 @@ final class AckStore {
                     ackRejectLogged.remove(r.id);
                 }
             }
+            dirty = true;
             save();
             if (core.debug()) {
                 core.log().info("Acknowledged " + chunk.size() + " delivery(s): " + res.body);
             }
             return true;
         }
-        if (res.code >= 400 && res.code < 500 && res.code != 401 && res.code != 429) {
+        if (res.code == 413) {
+            if (chunk.size() > 1) {
+                int mid = chunk.size() / 2;
+                boolean leftOk = flushChunk(chunk.subList(0, mid), sender);
+                boolean rightOk = flushChunk(chunk.subList(mid, chunk.size()), sender);
+                return leftOk && rightOk;
+            }
+            core.log().warning("Acknowledge payload too large (HTTP 413" + res.requestId
+                    + ") for single delivery " + chunk.get(0).id + "; keeping queued for retry.");
+            return false;
+        }
+        if (res.code == 400 || res.code == 422) {
             // Bisect so one poison-pill row does not wedge valid acks in the same chunk.
             if (chunk.size() > 1) {
                 int mid = chunk.size() / 2;
@@ -227,6 +243,7 @@ final class AckStore {
             Result r = chunk.get(0);
             quarantinedIds.add(r.id);
             pendingAcks.remove(r.id);
+            dirty = true;
             save();
             if (ackRejectLogged.size() > 500) {
                 ackRejectLogged.clear();
@@ -238,7 +255,7 @@ final class AckStore {
             }
             return true;
         }
-        // 401 / 429 / 5xx / transient: keep the ids and retry on the next poll cycle.
+        // 401 / 403 / 404 / 408 / 429 / 5xx / transient: keep the ids and retry on the next poll cycle.
         core.log().warning("Acknowledge failed (HTTP " + res.code + res.requestId
                 + "); will retry " + chunk.size() + " delivery(s) next poll. Body: " + res.body);
         return false;
@@ -273,45 +290,58 @@ final class AckStore {
 
     // Persistence of executed-but-unacked deliveries
 
-    synchronized void load() {
-        stateFile = new File(core.platform.dataFolder(), "pending-acks.json");
-        if (!stateFile.exists()) return;
-        try (Reader r = new InputStreamReader(new FileInputStream(stateFile), StandardCharsets.UTF_8)) {
-            JsonObject root = core.gson().fromJson(r, JsonObject.class);
-            if (root == null) return;
-            for (Map.Entry<String, JsonElement> e : root.entrySet()) {
-                if ("_quarantined".equals(e.getKey()) && e.getValue().isJsonArray()) {
-                    for (JsonElement q : e.getValue().getAsJsonArray()) {
-                        if (q.isJsonPrimitive()) quarantinedIds.add(q.getAsString());
-                    }
-                    continue;
-                }
-                if ("_delivered".equals(e.getKey()) && e.getValue().isJsonArray()) {
-                    for (JsonElement d : e.getValue().getAsJsonArray()) {
-                        if (d.isJsonPrimitive()) deliveredIds.add(d.getAsString());
-                    }
-                    continue;
-                }
-                if (!e.getValue().isJsonObject()) continue;
-                JsonObject o = e.getValue().getAsJsonObject();
-                boolean delivered = !o.has("status")
-                        || "delivered".equals(KantoPayApi.optString(o, "status", "delivered"));
-                String error = KantoPayApi.optString(o, "error", null);
-                pendingAcks.put(e.getKey(), new Result(e.getKey(), delivered, error));
+    void load() {
+        synchronized (ioLock) {
+            File target = new File(core.platform.dataFolder(), "pending-acks.json");
+            synchronized (this) {
+                stateFile = target;
             }
-        } catch (Exception ex) {
-            core.log().warning("Could not load pending-acks state (" + ex.getMessage() + "); continuing. "
-                    + "Server-side id-idempotency still prevents double-acknowledgment.");
+            if (!target.exists()) return;
+            try (Reader r = new InputStreamReader(new FileInputStream(target), StandardCharsets.UTF_8)) {
+                JsonObject root = core.gson().fromJson(r, JsonObject.class);
+                if (root == null) return;
+                synchronized (this) {
+                    for (Map.Entry<String, JsonElement> e : root.entrySet()) {
+                        if ("_quarantined".equals(e.getKey()) && e.getValue().isJsonArray()) {
+                            for (JsonElement q : e.getValue().getAsJsonArray()) {
+                                if (q.isJsonPrimitive()) quarantinedIds.add(q.getAsString());
+                            }
+                            continue;
+                        }
+                        if ("_delivered".equals(e.getKey()) && e.getValue().isJsonArray()) {
+                            for (JsonElement d : e.getValue().getAsJsonArray()) {
+                                if (d.isJsonPrimitive()) deliveredIds.add(d.getAsString());
+                            }
+                            continue;
+                        }
+                        if (!e.getValue().isJsonObject()) continue;
+                        JsonObject o = e.getValue().getAsJsonObject();
+                        boolean delivered = !o.has("status")
+                                || "delivered".equals(KantoPayApi.optString(o, "status", "delivered"));
+                        String error = KantoPayApi.optString(o, "error", null);
+                        pendingAcks.put(e.getKey(), new Result(e.getKey(), delivered, error));
+                    }
+                    dirty = false;
+                }
+            } catch (Exception ex) {
+                core.log().warning("Could not load pending-acks state (" + ex.getMessage() + "); continuing. "
+                        + "Server-side id-idempotency still prevents double-acknowledgment.");
+            }
         }
     }
 
-    synchronized void save() {
-        if (stateFile == null) return;
-        try {
-            File dir = core.platform.dataFolder();
-            if (!dir.exists()) {
-                dir.mkdirs();
+    void save() {
+        if (!dirty) return;
+        final File target;
+        final String json;
+        synchronized (this) {
+            if (!dirty) return;
+            if (stateFile == null) {
+                File folder = core.platform.dataFolder();
+                if (folder == null) return;
+                stateFile = new File(folder, "pending-acks.json");
             }
+            target = stateFile;
             JsonObject root = new JsonObject();
             for (Result r : pendingAcks.values()) {
                 JsonObject o = new JsonObject();
@@ -337,23 +367,31 @@ final class AckStore {
                     root.add("_delivered", d);
                 }
             }
-            File tmp = new File(dir, stateFile.getName() + ".tmp");
-            try (Writer w = new OutputStreamWriter(new FileOutputStream(tmp), StandardCharsets.UTF_8)) {
-                w.write(root.toString());
-            }
-            // Replace the live file so a crash mid-write can't corrupt it. Prefer a true
-            // atomic move; fall back to plain replace where the FS/OS (e.g. some Windows
-            // setups) doesn't support ATOMIC_MOVE.
+            json = root.toString();
+            dirty = false;
+        }
+        synchronized (ioLock) {
             try {
-                java.nio.file.Files.move(tmp.toPath(), stateFile.toPath(),
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-            } catch (java.nio.file.AtomicMoveNotSupportedException atomicUnsupported) {
-                java.nio.file.Files.move(tmp.toPath(), stateFile.toPath(),
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                File dir = target.getParentFile();
+                if (dir != null && !dir.exists()) {
+                    dir.mkdirs();
+                }
+                File tmp = new File(dir, target.getName() + ".tmp");
+                try (Writer w = new OutputStreamWriter(new FileOutputStream(tmp), StandardCharsets.UTF_8)) {
+                    w.write(json);
+                }
+                try {
+                    java.nio.file.Files.move(tmp.toPath(), target.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                } catch (java.nio.file.AtomicMoveNotSupportedException atomicUnsupported) {
+                    java.nio.file.Files.move(tmp.toPath(), target.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+            } catch (Exception ex) {
+                dirty = true;
+                core.log().warning("Could not persist pending-acks state: " + ex.getMessage());
             }
-        } catch (Exception ex) {
-            core.log().warning("Could not persist pending-acks state: " + ex.getMessage());
         }
     }
 

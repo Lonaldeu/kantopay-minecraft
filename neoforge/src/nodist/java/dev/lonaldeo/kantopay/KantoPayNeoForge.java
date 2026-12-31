@@ -38,6 +38,12 @@ public final class KantoPayNeoForge {
         bus.addListener((RegisterCommandsEvent e) -> ModCommands.register(e.getDispatcher(), platform));
         // The GG wave: every chat line is offered to the core, and a cheer's content is repainted.
         bus.addListener((ServerChatEvent e) -> {
+            if (platform.core.inputFlow.hasActive(e.getPlayer().getScoreboardName())) {
+                e.setCanceled(true);
+                String text = e.getRawText();
+                platform.sync(() -> platform.shop.handleInputReply(e.getPlayer(), text));
+                return;
+            }
             Component gg = platform.onChat(e.getPlayer().getScoreboardName(), e.getRawText());
             if (gg != null) e.setMessage(gg);
         });

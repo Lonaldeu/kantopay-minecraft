@@ -108,16 +108,32 @@ final class CommandSafety {
         if (root.equals("sudo") || root.equals("esudo") || root.equals("runas")) {
             int next = at + 1;
             if (next < w.length && unquote(w[next]).equalsIgnoreCase("-s")) next++;
-            return next + 1;
+            next++;
+            while (next < w.length && unquote(w[next]).equalsIgnoreCase("-s")) next++;
+            return next;
         }
-        if (root.equals("asconsole")) return at + 1;
+        if (root.equals("asconsole")) {
+            int next = at + 1;
+            while (next < w.length && unquote(w[next]).equalsIgnoreCase("-s")) next++;
+            return next;
+        }
         if (root.equals("cmi") && at + 1 < w.length) {
             int next = at + 1;
-            if (unquote(w[next]).equalsIgnoreCase("-s")) next++;
+            while (next < w.length && unquote(w[next]).equalsIgnoreCase("-s")) next++;
             if (next < w.length) {
                 String sub = unquote(w[next]);
-                if (sub.equalsIgnoreCase("sudo")) return next + 2;
-                if (sub.equalsIgnoreCase("asconsole")) return next + 1;
+                if (sub.equalsIgnoreCase("sudo")) {
+                    int target = next + 1;
+                    while (target < w.length && unquote(w[target]).equalsIgnoreCase("-s")) target++;
+                    target++;
+                    while (target < w.length && unquote(w[target]).equalsIgnoreCase("-s")) target++;
+                    return target;
+                }
+                if (sub.equalsIgnoreCase("asconsole")) {
+                    int cmdAt = next + 1;
+                    while (cmdAt < w.length && unquote(w[cmdAt]).equalsIgnoreCase("-s")) cmdAt++;
+                    return cmdAt;
+                }
             }
         }
         return -1;
@@ -142,7 +158,7 @@ final class CommandSafety {
             int old = at + 5 < w.length && w[at + 5].equalsIgnoreCase("detect") ? at + 11 : at + 5;
             boolean coordsAtLegacy = at + 4 < w.length
                     && looksLikeCoord(w[at + 2]) && looksLikeCoord(w[at + 3]) && looksLikeCoord(w[at + 4]);
-            if (firstRun < 0 || firstRun > old || coordsAtLegacy) {
+            if (firstRun < 0 || coordsAtLegacy) {
                 String oldDenied = deniedFrom(w, old, deny, depth + 1);
                 if (oldDenied != null) return oldDenied;
             }
@@ -316,7 +332,7 @@ final class CommandSafety {
                 int old = at + 5 < w.length && w[at + 5].equalsIgnoreCase("detect") ? at + 11 : at + 5;
                 boolean coordsAtLegacy = at + 4 < w.length
                         && looksLikeCoord(w[at + 2]) && looksLikeCoord(w[at + 3]) && looksLikeCoord(w[at + 4]);
-                if (firstRun < 0 || firstRun > old || coordsAtLegacy) {
+                if (firstRun < 0 || coordsAtLegacy) {
                     return notAllowedFrom(w, old, allow, depth + 1);
                 }
             }
@@ -454,6 +470,9 @@ final class CommandSafety {
                 // word is a player name, so none of this applies to them.
                 String word = lower(places, 2);
                 String verb = lower(places, 3);
+                if (LUCKPERMS_ROOTS.contains(root) && ("clone".equals(word) || "editor".equals(word))) {
+                    return word;
+                }
                 if (TEXT_SUBCOMMANDS.contains(word)) return null;
                 if (REMOVAL_VERBS.contains(word) || REMOVAL_VERBS.contains(verb)) return null;
                 // "permission set <node> false" is a negation: it takes the node away.
@@ -518,9 +537,8 @@ final class CommandSafety {
                     && ("set".equals(verb) || "settemp".equals(verb))
                     && !"false".equals(lower(args, 5))) {
                 String node = lower(args, 4);
-                if (node.startsWith("group.")) {
-                    return matchGroupToken(node.substring(6), blocked);
-                }
+                String gm = matchBlockedGroupNode(node, blocked);
+                if (gm != null) return gm;
             }
         }
         if (root.equals("pex") || root.equals("permissionsex")) {
@@ -530,8 +548,16 @@ final class CommandSafety {
             if ("user".equals(kind) && "group".equals(word) && ("add".equals(verb) || "set".equals(verb))) {
                 return matchGroupToken(lower(args, 4), blocked);
             }
+            if ("user".equals(kind) && "add".equals(word)) {
+                String gm = matchBlockedGroupNode(lower(args, 3), blocked);
+                if (gm != null) return gm;
+            }
             if ("group".equals(kind) && "user".equals(word) && ("add".equals(verb) || "set".equals(verb))) {
                 return matchGroupToken(lower(args, 1), blocked);
+            }
+            if ("group".equals(kind) && "add".equals(word)) {
+                String gm = matchBlockedGroupNode(lower(args, 3), blocked);
+                if (gm != null) return gm;
             }
             if ("group".equals(kind) && "parents".equals(word) && ("add".equals(verb) || "set".equals(verb))) {
                 return matchGroupToken(lower(args, 4), blocked);
@@ -549,13 +575,71 @@ final class CommandSafety {
         return null;
     }
 
+    private static String matchBlockedGroupNode(String node, Set<String> blocked) {
+        if (node == null || node.isEmpty()) return null;
+        String clean = node.replace("\\", "");
+        if ("*".equals(clean) || clean.startsWith("r=")) return clean;
+        if (clean.startsWith("group.")) {
+            return matchGroupToken(clean.substring(6), blocked);
+        }
+        int open = clean.indexOf('(');
+        int close = open < 0 ? -1 : clean.indexOf(')', open);
+        if (close > 0 && clean.substring(open, close).indexOf('-') < 0
+                && count(clean, '(') <= 3 && count(clean, '|') <= 32) {
+            String before = clean.substring(0, open);
+            String after = clean.substring(close + 1);
+            for (String alt : clean.substring(open + 1, close).split("\\|", -1)) {
+                String m = matchBlockedGroupNode(before + alt + after, blocked);
+                if (m != null) return m;
+            }
+            return null;
+        }
+        int cut = indexOfAny(clean, "([*?");
+        if (cut >= 0) {
+            String head = clean.substring(0, cut);
+            if (head.isEmpty()) return clean;
+            if (head.startsWith("group.")) {
+                String gHead = head.substring(6);
+                if (gHead.isEmpty()) return clean;
+                for (String bg : blocked) {
+                    if (bg.startsWith(gHead)) return clean;
+                }
+            } else if ("group.".startsWith(head)) {
+                return clean;
+            }
+        }
+        return null;
+    }
+
     private static String matchGroupToken(String rawGroup, Set<String> blocked) {
         if (rawGroup == null || rawGroup.isEmpty()) return null;
-        if (blocked.contains(rawGroup)) return rawGroup;
-        int colon = rawGroup.indexOf(':');
-        if (colon > 0 && colon + 1 < rawGroup.length()) {
-            String bare = rawGroup.substring(colon + 1);
+        String clean = rawGroup.replace("\\", "");
+        int open = clean.indexOf('(');
+        int close = open < 0 ? -1 : clean.indexOf(')', open);
+        if (close > 0 && clean.substring(open, close).indexOf('-') < 0
+                && count(clean, '(') <= 3 && count(clean, '|') <= 32) {
+            String before = clean.substring(0, open);
+            String after = clean.substring(close + 1);
+            for (String alt : clean.substring(open + 1, close).split("\\|", -1)) {
+                String m = matchGroupToken(before + alt + after, blocked);
+                if (m != null) return m;
+            }
+            return null;
+        }
+        if (blocked.contains(clean)) return rawGroup;
+        int colon = clean.indexOf(':');
+        if (colon > 0 && colon + 1 < clean.length()) {
+            String bare = clean.substring(colon + 1);
             if (blocked.contains(bare)) return rawGroup;
+            clean = bare;
+        }
+        int cut = indexOfAny(clean, "([*?");
+        if (cut >= 0) {
+            String head = clean.substring(0, cut);
+            if (head.isEmpty()) return rawGroup;
+            for (String bg : blocked) {
+                if (bg.startsWith(head)) return rawGroup;
+            }
         }
         return null;
     }

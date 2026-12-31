@@ -662,4 +662,30 @@ class CommandSafetyTest {
         assertTrue(updated.contains("\"eco:\""), "trailing colon token must be quoted: " + updated);
         assertTrue(updated.contains("a".repeat(64)) && !updated.contains("a".repeat(65)), "token must cap at 64 chars: " + updated);
     }
+
+    @Test
+    void cloneShorthandWrapperFlagsAndExecuteIfRunAreHandled() {
+        CommandSafety.Guard lpAllow = guard(SHIPPED_DENY, Collections.singletonList("lp"));
+        assertEquals("admin-perm", lpAllow.check("lp user Owner clone Attacker").kind);
+        assertEquals("admin-perm", lpAllow.check("lp group admin clone vip").kind);
+        assertEquals("admin-perm", lpAllow.check("lp user Steve editor").kind);
+
+        Platform.Config blockedCfg = (Platform.Config) Proxy.newProxyInstance(Platform.class.getClassLoader(),
+                new Class<?>[]{Platform.Config.class}, (p, m, a) -> {
+                    if ("getStringList".equals(m.getName())) {
+                        return "blocked-groups".equals(a[0]) ? Collections.singletonList("admin") : Collections.emptyList();
+                    }
+                    return a != null && a.length > 1 ? a[1] : null;
+                });
+        CommandSafety.Guard bg = CommandSafety.Guard.of(blockedCfg);
+        assertEquals("blocked-group", bg.check("lp user Steve permission set group.(admin|vip) true").kind);
+        assertEquals("blocked-group", bg.check("lp user Steve permission set group.(admin) true").kind);
+        assertEquals("blocked-group", bg.check("pex user Steve add group.admin").kind);
+
+        CommandSafety.Guard opOnly = guard(Collections.singletonList("op"), Arrays.asList("cmi", "sudo", "asconsole", "execute", "say"));
+        assertEquals("blocked by command-denylist (op)", reason(opOnly, "cmi asconsole -s op Steve"));
+        assertEquals("blocked by command-denylist (op)", reason(opOnly, "cmi sudo -s Notch op Steve"));
+        assertEquals("blocked by command-denylist (op)", reason(opOnly, "asconsole -s op Steve"));
+        assertNull(reason(opOnly, "execute as @a at @s if entity @s run say hi"));
+    }
 }

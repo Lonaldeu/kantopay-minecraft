@@ -158,18 +158,33 @@ final class RichText {
      * "&aThanks <bold>{player}</bold> for buying" stays green after the bold, as the seller
      * meant. Returns the characters it used, or 0 when there is no code at i.
      */
+    private static final char[] HEX_CHARS = "0123456789abcdef".toCharArray();
+    private static final java.util.regex.Pattern STRIP_TAGS = java.util.regex.Pattern.compile("<[^<>]*>");
+    private static final java.util.regex.Pattern STRIP_LEGACY = java.util.regex.Pattern.compile("[&§](#[0-9a-fA-F]{6}|[0-9a-fk-orxA-FK-ORX])");
+    private static final java.util.regex.Pattern STRIP_SECTION_PAIR = java.util.regex.Pattern.compile("§.?");
+
+    private static String toHashHex(int rgb) {
+        char[] buf = new char[7];
+        buf[0] = '#';
+        for (int i = 6; i >= 1; i--) {
+            buf[i] = HEX_CHARS[rgb & 0xF];
+            rgb >>>= 4;
+        }
+        return new String(buf);
+    }
+
     private static int legacyCode(String s, int i, List<Node> stack, StringBuilder text) {
         if (i + 1 >= s.length()) return 0;
         String name;
         int used;
         int rgb = hexCodeAt(s, i);
         if (rgb >= 0) {
-            name = String.format("#%06x", rgb);
+            name = toHashHex(rgb);
             used = s.charAt(i + 1) == '#' ? 8 : 14;
         } else {
             char code = Character.toLowerCase(s.charAt(i + 1));
             int digit = Character.digit(code, 16);
-            if (digit >= 0) name = String.format("#%06x", RGB[digit]);
+            if (digit >= 0) name = toHashHex(RGB[digit]);
             else if ("klmno".indexOf(code) >= 0 || code == 'r') name = "&" + code;
             else return 0;
             used = 2;
@@ -367,9 +382,10 @@ final class RichText {
                 return;
             }
         }
-        String hex = String.format("%06x", rgb & 0xFFFFFF);
         out.append(S).append('x');
-        for (int i = 0; i < 6; i++) out.append(S).append(hex.charAt(i));
+        for (int shift = 20; shift >= 0; shift -= 4) {
+            out.append(S).append(HEX_CHARS[(rgb >>> shift) & 0xF]);
+        }
     }
 
     private static int visibleLength(Node node) {
@@ -451,7 +467,7 @@ final class RichText {
      * (Bukkit before 1.16). Everything else is left as it is.
      */
     static String downgrade(String legacy) {
-        if (legacy == null || legacy.indexOf(S + "x") < 0) return legacy;
+        if (legacy == null || (legacy.indexOf(S + "x") < 0 && legacy.indexOf(S + "X") < 0)) return legacy;
         StringBuilder out = new StringBuilder(legacy.length());
         for (int i = 0; i < legacy.length(); i++) {
             char c = legacy.charAt(i);
@@ -524,8 +540,8 @@ final class RichText {
     /** Legacy codes and angle-bracket tags removed: what a player typed, as plain text. */
     static String strip(String s) {
         if (s == null) return "";
-        String noTags = s.replaceAll("<[^<>]*>", "");
-        return noTags.replaceAll("[&§](#[0-9a-fA-F]{6}|[0-9a-fk-orxA-FK-ORX])", "").replace("§", "");
+        String noTags = STRIP_TAGS.matcher(s).replaceAll("");
+        return STRIP_LEGACY.matcher(noTags).replaceAll("").replace("§", "");
     }
 
     /**
@@ -535,7 +551,6 @@ final class RichText {
      */
     static String literal(String value) {
         if (value == null) return "";
-        // "§c" goes as a pair - dropping only the "§" would leave a stray "c" in the name.
-        return value.replaceAll("§.?", "").replace("\\", "").replace("<", "\\<").replace("&", "");
+        return STRIP_SECTION_PAIR.matcher(value).replaceAll("").replace("\\", "").replace("<", "\\<").replace("&", "");
     }
 }

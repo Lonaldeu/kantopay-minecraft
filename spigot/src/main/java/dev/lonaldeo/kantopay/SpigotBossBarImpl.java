@@ -22,10 +22,10 @@ final class SpigotBossBarImpl {
     private final File legacyStateFile;
 
     private volatile boolean goalEnabled;
-    private BossBar goalBar;
+    private volatile BossBar goalBar;
 
-    private BossBar ggBar;
-    private Platform.Task ggTickTask;
+    private volatile BossBar ggBar;
+    private volatile Platform.Task ggTickTask;
     private volatile String ggBuyer = "";
     private volatile String ggTargetOnly;
     private volatile int ggTotalSec = 20;
@@ -144,7 +144,7 @@ final class SpigotBossBarImpl {
             goalBar.setProgress(progress);
             goalBar.setVisible(true);
             for (Player p : Bukkit.getOnlinePlayers()) {
-                if (!goalBar.getPlayers().contains(p)) goalBar.addPlayer(p);
+                goalBar.addPlayer(p);
             }
         });
     }
@@ -184,13 +184,16 @@ final class SpigotBossBarImpl {
     void endGgWave() {
         ggExpiresAtMs = 0L;
         ggTargetOnly = null;
-        if (ggTickTask != null) {
-            ggTickTask.cancel();
-            ggTickTask = null;
+        Platform.Task tt = ggTickTask;
+        ggTickTask = null;
+        if (tt != null) {
+            tt.cancel();
         }
+        if (ggBar == null) return;
         plugin.sync(() -> {
-            if (ggBar != null) {
-                ggBar.removeAll();
+            BossBar b = ggBar;
+            if (b != null) {
+                b.removeAll();
                 ggBar = null;
             }
         });
@@ -238,20 +241,52 @@ final class SpigotBossBarImpl {
 
     void onPlayerJoin(Player p) {
         if (p == null) return;
-        if (goalEnabled && goalBar != null) {
-            goalBar.addPlayer(p);
+        if (!goalEnabled && ggBar == null) return;
+        if (FoliaScheduler.PRESENT) {
+            final java.util.UUID id = p.getUniqueId();
+            plugin.sync(() -> {
+                Player online = Bukkit.getPlayer(id);
+                if (online == null || !online.isOnline()) return;
+                attachJoinViewer(online);
+            });
+            return;
         }
-        if (ggBar != null && ggExpiresAtMs > System.currentTimeMillis()) {
-            if (ggTargetOnly == null || ggTargetOnly.isEmpty() || ggTargetOnly.equalsIgnoreCase(p.getName())) {
-                ggBar.addPlayer(p);
+        attachJoinViewer(p);
+    }
+
+    private void attachJoinViewer(Player p) {
+        BossBar gb = goalBar;
+        if (goalEnabled && gb != null) {
+            gb.addPlayer(p);
+        }
+        BossBar wave = ggBar;
+        if (wave != null && ggExpiresAtMs > System.currentTimeMillis()) {
+            String only = ggTargetOnly;
+            if (only == null || only.isEmpty() || only.equalsIgnoreCase(p.getName())) {
+                wave.addPlayer(p);
             }
         }
     }
 
     void onPlayerQuit(Player p) {
         if (p == null) return;
-        if (goalBar != null) goalBar.removePlayer(p);
-        if (ggBar != null) ggBar.removePlayer(p);
+        if (goalBar == null && ggBar == null) return;
+        if (FoliaScheduler.PRESENT) {
+            final java.util.UUID id = p.getUniqueId();
+            plugin.sync(() -> {
+                Player online = Bukkit.getPlayer(id);
+                Player target = online != null ? online : p;
+                BossBar gb = goalBar;
+                if (gb != null) gb.removePlayer(target);
+                BossBar wave = ggBar;
+                if (wave != null) wave.removePlayer(target);
+            });
+            return;
+        }
+        BossBar gb = goalBar;
+        if (gb != null) gb.removePlayer(p);
+        BossBar wave = ggBar;
+        if (wave != null) wave.removePlayer(p);
     }
 
     void clearAll() {

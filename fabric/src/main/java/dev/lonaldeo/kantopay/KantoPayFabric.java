@@ -4,6 +4,7 @@ import net.fabricmc.api.DedicatedServerModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.message.v1.ServerMessageDecoratorEvent;
+import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.network.chat.ChatDecorator;
@@ -34,6 +35,15 @@ public final class KantoPayFabric implements DedicatedServerModInitializer {
                 platform.onQuit(handler.player.getScoreboardName()));
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
                 ModCommands.register(dispatcher, platform));
+        // Intercept chat replies while a checkout input/code prompt is active for the player.
+        ServerMessageEvents.ALLOW_CHAT_MESSAGE.register((message, sender, params) -> {
+            if (sender != null && platform.core.inputFlow.hasActive(sender.getScoreboardName())) {
+                String text = message.signedContent();
+                platform.sync(() -> platform.shop.handleInputReply(sender, text));
+                return false;
+            }
+            return true;
+        });
         // The GG wave: the content phase, so a styling mod decorating after us still sees the line.
         ServerMessageDecoratorEvent.EVENT.register(ServerMessageDecoratorEvent.CONTENT_PHASE,
                 (sender, message) -> decorate(platform, sender, message));

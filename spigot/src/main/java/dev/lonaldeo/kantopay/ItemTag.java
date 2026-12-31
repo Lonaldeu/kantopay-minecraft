@@ -4,60 +4,80 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.plugin.Plugin;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 
 /**
- * Tags delivered items via PersistentDataContainer (1.14+) using reflection so older
- * servers still load. Pre-1.14 servers fall back to field matching during scan.
+ * Tags delivered items via PersistentDataContainer (1.14+) using cached reflection so older
+ * servers still load and runtime inventory scans avoid repeated lookups.
  */
 final class ItemTag {
 
     private static final String KEY_ID = "item_id";
     private static final String KEY_TX = "transaction";
 
-    /** Whether this server supports the durable mark at all. */
-    static final boolean SUPPORTED = detect();
+    static final boolean SUPPORTED;
+    private static final Class<?> KEY_CLASS;
+    private static final Constructor<?> KEY_CTOR;
+    private static final Object STRING_TYPE;
+    private static final Method GET_PDC;
+    private static final Method PDC_SET;
+    private static final Method PDC_GET;
+
+    static {
+        boolean ok = false;
+        Class<?> keyCls = null;
+        Constructor<?> keyCtor = null;
+        Object strType = null;
+        Method getPdc = null;
+        Method pdcSet = null;
+        Method pdcGet = null;
+        try {
+            Class<?> pdcCls = Class.forName("org.bukkit.persistence.PersistentDataContainer");
+            Class<?> typeCls = Class.forName("org.bukkit.persistence.PersistentDataType");
+            keyCls = Class.forName("org.bukkit.NamespacedKey");
+            keyCtor = keyCls.getConstructor(Plugin.class, String.class);
+            strType = typeCls.getField("STRING").get(null);
+            getPdc = ItemMeta.class.getMethod("getPersistentDataContainer");
+            pdcSet = pdcCls.getMethod("set", keyCls, typeCls, Object.class);
+            pdcGet = pdcCls.getMethod("get", keyCls, typeCls);
+            getPdc.setAccessible(true);
+            pdcSet.setAccessible(true);
+            pdcGet.setAccessible(true);
+            ok = true;
+        } catch (Throwable ignored) {
+        }
+        SUPPORTED = ok;
+        KEY_CLASS = keyCls;
+        KEY_CTOR = keyCtor;
+        STRING_TYPE = strType;
+        GET_PDC = getPdc;
+        PDC_SET = pdcSet;
+        PDC_GET = pdcGet;
+    }
 
     private ItemTag() {}
 
-    private static boolean detect() {
-        try {
-            Class.forName("org.bukkit.persistence.PersistentDataContainer");
-            return true;
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    /** Stamps a copy of the item. Returns the item either way: an unmarked item still delivers. */
     static ItemStack stamp(Plugin plugin, ItemStack item, String itemId, String transaction) {
         if (!SUPPORTED || item == null) return item;
         try {
             ItemMeta meta = item.getItemMeta();
             if (meta == null) return item;
-            Object container = call(meta, "getPersistentDataContainer");
-            Object stringType = field("org.bukkit.persistence.PersistentDataType", "STRING");
-            Class<?> keyClass = Class.forName("org.bukkit.NamespacedKey");
-            Class<?> typeClass = Class.forName("org.bukkit.persistence.PersistentDataType");
-            Method set = container.getClass().getMethod("set", keyClass, typeClass, Object.class);
-            set.setAccessible(true);
-            set.invoke(container, key(plugin, KEY_ID), stringType, itemId);
+            Object container = GET_PDC.invoke(meta);
+            PDC_SET.invoke(container, KEY_CTOR.newInstance(plugin, KEY_ID), STRING_TYPE, itemId);
             if (transaction != null && !transaction.isEmpty()) {
-                set.invoke(container, key(plugin, KEY_TX), stringType, transaction);
+                PDC_SET.invoke(container, KEY_CTOR.newInstance(plugin, KEY_TX), STRING_TYPE, transaction);
             }
             item.setItemMeta(meta);
         } catch (Throwable ignored) {
-            // An unmarked item is a worse audit trail, never a failed delivery.
         }
         return item;
     }
 
-    /** The catalog id this item was delivered as, or null if it carries no mark. */
     static String idOf(Plugin plugin, ItemStack item) {
         return read(plugin, item, KEY_ID);
     }
 
-    /** The transaction this item was delivered for, or null. */
     static String transactionOf(Plugin plugin, ItemStack item) {
         return read(plugin, item, KEY_TX);
     }
@@ -67,32 +87,12 @@ final class ItemTag {
         try {
             ItemMeta meta = item.getItemMeta();
             if (meta == null) return null;
-            Object container = call(meta, "getPersistentDataContainer");
-            Object stringType = field("org.bukkit.persistence.PersistentDataType", "STRING");
-            Class<?> keyClass = Class.forName("org.bukkit.NamespacedKey");
-            Class<?> typeClass = Class.forName("org.bukkit.persistence.PersistentDataType");
-            Method get = container.getClass().getMethod("get", keyClass, typeClass);
-            get.setAccessible(true);
-            Object v = get.invoke(container, key(plugin, which), stringType);
+            Object container = GET_PDC.invoke(meta);
+            Object v = PDC_GET.invoke(container, KEY_CTOR.newInstance(plugin, which), STRING_TYPE);
             return v == null ? null : String.valueOf(v);
         } catch (Throwable t) {
             return null;
         }
-    }
-
-    private static Object key(Plugin plugin, String name) throws Exception {
-        Class<?> keyClass = Class.forName("org.bukkit.NamespacedKey");
-        return keyClass.getConstructor(Plugin.class, String.class).newInstance(plugin, name);
-    }
-
-    private static Object call(Object target, String method) throws Exception {
-        Method m = target.getClass().getMethod(method);
-        m.setAccessible(true);
-        return m.invoke(target);
-    }
-
-    private static Object field(String className, String fieldName) throws Exception {
-        return Class.forName(className).getField(fieldName).get(null);
     }
 
     /** Pre-1.14 fallback matching material and display name. */

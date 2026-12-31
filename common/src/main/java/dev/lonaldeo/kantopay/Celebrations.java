@@ -1,6 +1,7 @@
 package dev.lonaldeo.kantopay;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -68,12 +69,15 @@ final class Celebrations {
         String only;                 // the one player whose lines count, or null = anyone
         Consumer<String> sink;       // null = broadcast the summary
         final Set<String> cheered = new HashSet<>();
+        Platform.Task timer;
         int epoch;
     }
 
     private final Object waveLock = new Object();
     private final Wave publicWave = new Wave();
     private final Wave previewWave = new Wave();
+    private volatile List<String> cachedWordsSource;
+    private volatile Set<String> cachedPhrases = Collections.emptySet();
 
     // The goal, edge-triggered: the last state this server saw, null until it has looked. Reset
     // on every enable and reload, so the first look after either only records - a restart with
@@ -110,9 +114,15 @@ final class Celebrations {
         synchronized (this) {
             goalReached = null;
         }
-        // A plugin disabled and enabled again (PlugMan) keeps this object, and its wave timers
-        // were cancelled with it: close the waves quietly rather than let the next sale post an
-        // old wave's summary. The epoch bump also stops any timer that did survive.
+        stop();
+        // Even with placeholders off (then nothing else reads the goal), so the sale that
+        // crosses it has a baseline to cross from.
+        if (enabled() && cfg().getBoolean("goal.enabled", false)) core.stats.refreshGoalSoon();
+    }
+
+    void stop() {
+        cachedWordsSource = null;
+        cachedPhrases = Collections.emptySet();
         synchronized (waveLock) {
             for (Wave w : new Wave[]{publicWave, previewWave}) {
                 w.buyer = null;
@@ -120,13 +130,13 @@ final class Celebrations {
                 w.sink = null;
                 w.until = 0;
                 w.cheered.clear();
+                Platform.Task t = w.timer;
+                w.timer = null;
+                if (t != null) t.cancel();
                 w.epoch++;
             }
         }
         core.platform.onGgWaveEnd();
-        // Even with placeholders off (then nothing else reads the goal), so the sale that
-        // crosses it has a baseline to cross from.
-        if (enabled() && cfg().getBoolean("goal.enabled", false)) core.stats.refreshGoalSoon();
     }
 
     /** True while goal celebrations are on and the goal has not been seen since enable/reload. */
@@ -303,7 +313,7 @@ final class Celebrations {
         long now = System.currentTimeMillis();
         if (!live(publicWave, now) && !live(previewWave, now)) return null;
         Platform.Config c = cfg();
-        if (!isCheer(message, c.getStringList("gg-wave.words"))) return null;
+        if (!isCheerWithPhrases(message, cheerPhrases(c.getStringList("gg-wave.words")))) return null;
         // Both, not either: a preview's player cheering during a real sale counts in each.
         boolean counted = cheer(publicWave, player, now) | cheer(previewWave, player, now);
         if (!counted) return null;
@@ -336,6 +346,9 @@ final class Celebrations {
         final int epoch;
         synchronized (waveLock) {
             previous = closeLocked(w);   // a newer sale takes over; the old wave still gets its line
+            Platform.Task prevTimer = w.timer;
+            w.timer = null;
+            if (prevTimer != null) prevTimer.cancel();
             w.buyer = buyer;
             w.only = only;
             w.sink = sink;
@@ -345,18 +358,27 @@ final class Celebrations {
         }
         if (previous != null) previous.run();
         core.platform.onGgWaveStart(buyer, seconds, only);
-        core.platform.asyncLater(() -> {
+        Platform.Task scheduled = core.platform.asyncLater(() -> {
             Runnable summary;
             boolean anyLive;
             synchronized (waveLock) {
                 if (epoch != w.epoch) return;   // a newer wave replaced this one
+                w.timer = null;
                 summary = closeLocked(w);
                 long now = System.currentTimeMillis();
                 anyLive = live(publicWave, now) || live(previewWave, now);
             }
+            if (!core.platform.isEnabled()) return;
             if (!anyLive) core.platform.onGgWaveEnd();
             if (summary != null) core.platform.sync(summary);
         }, seconds * 20L);
+        synchronized (waveLock) {
+            if (epoch == w.epoch) {
+                w.timer = scheduled;
+            } else if (scheduled != null) {
+                scheduled.cancel();
+            }
+        }
     }
 
     // Ends the wave; returns what announces its summary (run it outside the lock), or null.
@@ -383,17 +405,55 @@ final class Celebrations {
      * A cheer: the whole line, lowercased, letters and spaces only, is one of the configured
      * phrases - or every word in it is a configured word or a run of g's ("gg", "GGGG", "gg gg").
      */
-    static boolean isCheer(String message, List<String> words) {
-        String m = normalize(RichText.strip(message));
-        if (m.isEmpty() || m.length() > 40) return false;
+    private static final Set<String> DEFAULT_CHEER_PHRASES = buildCheerPhrases(
+            java.util.Arrays.asList("gg", "ggs", "ggwp", "gg wp", "good game"));
+
+    private static Set<String> buildCheerPhrases(List<String> words) {
         Set<String> phrases = new HashSet<>();
-        for (String w : words.isEmpty() ? java.util.Arrays.asList("gg", "ggs", "ggwp", "gg wp", "good game") : words) {
+        for (String w : words) {
             String n = normalize(w);
             if (!n.isEmpty()) phrases.add(n);
         }
+        return phrases;
+    }
+
+    private static boolean isGRun(String token) {
+        int len = token.length();
+        if (len < 2) return false;
+        int end = token.charAt(len - 1) == 's' ? len - 1 : len;
+        if (end < 2) return false;
+        for (int i = 0; i < end; i++) {
+            if (token.charAt(i) != 'g') return false;
+        }
+        return true;
+    }
+
+    private Set<String> cheerPhrases(List<String> words) {
+        if (words == null || words.isEmpty()) return DEFAULT_CHEER_PHRASES;
+        if (words.equals(cachedWordsSource)) return cachedPhrases;
+        Set<String> built = buildCheerPhrases(words);
+        cachedWordsSource = new java.util.ArrayList<>(words);
+        cachedPhrases = built;
+        return built;
+    }
+
+    static boolean isCheer(String message, List<String> words) {
+        Set<String> phrases = (words == null || words.isEmpty()) ? DEFAULT_CHEER_PHRASES : buildCheerPhrases(words);
+        return isCheerWithPhrases(message, phrases);
+    }
+
+    private static boolean isCheerWithPhrases(String message, Set<String> phrases) {
+        String m = normalize(RichText.strip(message));
+        if (m.isEmpty() || m.length() > 40) return false;
         if (phrases.contains(m)) return true;
-        for (String token : m.split(" ")) {
-            if (!phrases.contains(token) && !token.matches("g{2,}s?")) return false;
+        int start = 0;
+        int len = m.length();
+        while (start < len) {
+            int space = m.indexOf(' ', start);
+            int end = space < 0 ? len : space;
+            String token = m.substring(start, end);
+            if (!phrases.contains(token) && !isGRun(token)) return false;
+            start = end + 1;
         }
         return true;
     }

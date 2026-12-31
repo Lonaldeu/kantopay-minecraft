@@ -61,19 +61,21 @@ final class Placeholders {
         StatsCache.Goal g = stats.goal();
         if (g == null) return stats.loading();
         switch (field) {
-            case "revenue":  return stats.money(g.revenue);
+            case "revenue":  return g.formattedRevenue != null ? g.formattedRevenue : stats.money(g.revenue);
             case "orders":   return String.valueOf(g.orders);
             case "period":   return g.period;
-            case "target":   return g.target == null ? stats.none() : stats.money(g.target);
+            case "target":   return g.target == null ? stats.none()
+                    : (g.formattedTarget != null ? g.formattedTarget : stats.money(g.target));
             case "progress": return g.progress == null ? stats.none()
-                    : String.format(Locale.ROOT, "%.1f", g.progress);
+                    : (g.formattedProgress != null ? g.formattedProgress
+                            : String.format(Locale.ROOT, "%.1f", g.progress));
             case "remaining":
-                // The API caps progress at 100 but not revenue, so an over-funded goal
-                // reports 0 remaining rather than a negative number.
                 if (g.target == null) return stats.none();
-                return stats.money(Math.max(0, g.target - g.revenue));
+                return g.formattedRemaining != null ? g.formattedRemaining
+                        : stats.money(Math.max(0, g.target - g.revenue));
             case "bar":
-                return g.progress == null ? stats.none() : stats.bar(g.progress);
+                return g.progress == null ? stats.none()
+                        : (g.formattedBar != null ? g.formattedBar : stats.bar(g.progress));
             default:
                 return null;
         }
@@ -81,33 +83,35 @@ final class Placeholders {
 
     // "1_name" / "1_spent" / "1_orders" - 1-based, so index 1 is the leader.
     private static String top(StatsCache stats, String rest) {
-        String[] parts = rest.split("_", 2);
-        if (parts.length != 2) return null;
-        int idx = parseIndex(parts[0]);
+        int sep = rest.indexOf('_');
+        if (sep <= 0 || sep + 1 >= rest.length()) return null;
+        int idx = parseIndex(rest.substring(0, sep));
+        String field = rest.substring(sep + 1);
         List<StatsCache.Customer> list = stats.top();
         if (idx < 1) return null;
         if (idx > list.size()) return stats.none();
         StatsCache.Customer c = list.get(idx - 1);
-        switch (parts[1]) {
+        switch (field) {
             case "name":   return c.player.isEmpty() ? stats.none() : c.player;
-            case "spent":  return stats.money(c.spent);
+            case "spent":  return c.formattedSpent != null ? c.formattedSpent : stats.money(c.spent);
             case "orders": return String.valueOf(c.orders);
             default:       return null;
         }
     }
 
     private static String recent(StatsCache stats, String rest) {
-        String[] parts = rest.split("_", 2);
-        if (parts.length != 2) return null;
-        int idx = parseIndex(parts[0]);
+        int sep = rest.indexOf('_');
+        if (sep <= 0 || sep + 1 >= rest.length()) return null;
+        int idx = parseIndex(rest.substring(0, sep));
+        String field = rest.substring(sep + 1);
         List<StatsCache.Payment> list = stats.recent();
         if (idx < 1) return null;
         if (idx > list.size()) return stats.none();
         StatsCache.Payment pay = list.get(idx - 1);
-        switch (parts[1]) {
+        switch (field) {
             case "player":  return pay.player.isEmpty() ? stats.none() : pay.player;
             case "product": return pay.product.isEmpty() ? stats.none() : pay.product;
-            case "amount":  return stats.money(pay.amount);
+            case "amount":  return pay.formattedAmount != null ? pay.formattedAmount : stats.money(pay.amount);
             case "method":  return pay.method.isEmpty() ? stats.none() : pay.method;
             default:        return null;
         }
@@ -133,7 +137,7 @@ final class Placeholders {
         switch (field) {
             case "found":      return String.valueOf(s.found);
             case "orders":     return String.valueOf(s.orders);
-            case "spent":      return stats.money(s.spent);
+            case "spent":      return s.formattedSpent != null ? s.formattedSpent : stats.money(s.spent);
             case "first_paid": return s.firstPaidAt.isEmpty() ? stats.none() : s.firstPaidAt;
             case "last_paid":  return s.lastPaidAt.isEmpty() ? stats.none() : s.lastPaidAt;
             default:           return null;

@@ -11,11 +11,14 @@ import org.bukkit.Sound;
 import org.bukkit.entity.Firework;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.meta.FireworkMeta;
-import org.bukkit.metadata.FixedMetadataValue;
 import org.bukkit.plugin.Plugin;
 
+import java.lang.reflect.Method;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
@@ -37,6 +40,20 @@ final class CelebrationEffects {
      * a roof would see theirs burst at head height.
      */
     static final String FIREWORK_TAG = "kantopay-celebration";
+    private static final int MAX_TRACKED_FIREWORKS = 512;
+    private static final Set<UUID> TRACKED_FIREWORKS = ConcurrentHashMap.newKeySet();
+
+    static boolean isTrackedFirework(UUID id) {
+        return id != null && TRACKED_FIREWORKS.contains(id);
+    }
+
+    static boolean consumeTrackedFirework(UUID id) {
+        return id != null && TRACKED_FIREWORKS.remove(id);
+    }
+
+    static void clearTrackedFireworks() {
+        TRACKED_FIREWORKS.clear();
+    }
 
     private CelebrationEffects() {
     }
@@ -88,7 +105,14 @@ final class CelebrationEffects {
         for (int i = 0; i < fx.fireworks; i++) {
             Location at = base.clone().add(r.nextDouble(-1.5, 1.5), 2.2, r.nextDouble(-1.5, 1.5));
             Firework fw = p.getWorld().spawn(at, Firework.class);
-            fw.setMetadata(FIREWORK_TAG, new FixedMetadataValue(plugin, Boolean.TRUE));
+            final UUID fwId = fw.getUniqueId();
+            if (TRACKED_FIREWORKS.size() >= MAX_TRACKED_FIREWORKS) {
+                TRACKED_FIREWORKS.clear();
+            }
+            TRACKED_FIREWORKS.add(fwId);
+            if (plugin instanceof KantoPayPlugin) {
+                ((KantoPayPlugin) plugin).asyncLater(() -> TRACKED_FIREWORKS.remove(fwId), 100L);
+            }
             FireworkMeta meta = fw.getFireworkMeta();
             meta.addEffect(effect);
             meta.setPower(1);
@@ -180,8 +204,29 @@ final class CelebrationEffects {
         }
         // The plain lookup is what the broadcast sound always used, so it still plays wherever it
         // did. An unknown name throws here, and the caller skips the sound.
-        if (sound == null) sound = Sound.valueOf(name.toUpperCase(Locale.ROOT));
+        if (sound == null) sound = resolveFallbackSound(name);
+        if (sound == null) throw new IllegalArgumentException("Unknown sound: " + name);
         p.playSound(p.getLocation(), sound, 1f, 1f);
+    }
+
+    private static Sound resolveFallbackSound(String name) {
+        String keyName = name.toLowerCase(Locale.ROOT).replace('_', '.');
+        try {
+            Class<?> regClass = Class.forName("org.bukkit.Registry");
+            Object sounds = regClass.getField("SOUNDS").get(null);
+            Class<?> nkClass = Class.forName("org.bukkit.NamespacedKey");
+            Object nk = nkClass.getMethod("minecraft", String.class).invoke(null, keyName);
+            Object found = sounds.getClass().getMethod("get", nkClass).invoke(sounds, nk);
+            if (found instanceof Sound) return (Sound) found;
+        } catch (Throwable ignored) {
+        }
+        try {
+            Method valueOf = Sound.class.getMethod("valueOf", String.class);
+            Object found = valueOf.invoke(null, name.toUpperCase(Locale.ROOT));
+            if (found instanceof Sound) return (Sound) found;
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static void skipped(Plugin plugin, String what, Throwable t) {

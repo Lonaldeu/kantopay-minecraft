@@ -157,4 +157,17 @@ public class AckStoreTest {
         assertEquals(1, store.quarantinedSize());
         assertTrue(store.alreadyHandled("bad-status"));
     }
+
+    @Test
+    void transient403And404And408RetryWithoutQuarantine(@TempDir Path dir) {
+        KantoPayCore core = stubCore(dir);
+        AckStore store = core.acks;
+        store.load();
+        store.record(new AckStore.Result("del-1", true, null));
+        for (int code : new int[]{403, 404, 408, 413}) {
+            store.flushWithSender(jsonBody -> new KantoPayApi.Response(code, "", ""));
+            assertFalse(store.isEmpty(), "HTTP " + code + " must keep ack queued");
+            assertEquals(0, store.quarantinedSize(), "HTTP " + code + " must not quarantine");
+        }
+    }
 }

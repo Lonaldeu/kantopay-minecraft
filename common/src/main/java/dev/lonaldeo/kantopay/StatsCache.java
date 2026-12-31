@@ -32,6 +32,9 @@ final class StatsCache {
 
     // Per-player records, keyed by lowercase name.
     private final Map<String, PlayerStats> players = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicInteger epoch = new java.util.concurrent.atomic.AtomicInteger(0);
+    private volatile Platform.Task goalTask;
+    private volatile Platform.Task joinFlushTask;
 
     // Backoff state for 403 (forbidden/missing scope) and 429 (rate limit), reset on clear()/reload.
     private static final long FORBIDDEN_COOLDOWN_MS = 3_600_000L; // 60 minutes
@@ -99,18 +102,23 @@ final class StatsCache {
         long age = System.currentTimeMillis() - serverFetchedAt;
         if (age < cfgInt("refresh-seconds", 300) * 1000L) return;
         if (!serverFetching.compareAndSet(false, true)) return; // one refresh in flight
+        final int myEpoch = epoch.get();
         core.platform.async(() -> {
+            boolean ok = false;
             try {
+                if (myEpoch != epoch.get() || !core.platform.isEnabled()) return;
                 if (needGoalOnly) {
-                    fetchGoal(false);
+                    ok = fetchGoal(false);
                 } else {
-                    fetchServerWide();
+                    ok = fetchServerWide();
                 }
-                serverFetchedAt = System.currentTimeMillis();
+                if (ok && myEpoch == epoch.get()) {
+                    serverFetchedAt = System.currentTimeMillis();
+                }
             } finally {
                 serverFetching.set(false);
             }
-            if (needFull) {
+            if (needFull && myEpoch == epoch.get() && core.platform.isEnabled()) {
                 refreshOnlinePlayers();
             }
         });
@@ -137,10 +145,16 @@ final class StatsCache {
         if (!goalScheduled.compareAndSet(false, true)) return;
         long cadenceWait = Math.max(2_000L, 10_000L - (System.currentTimeMillis() - goalFetchedAt));
         long wait = Math.max(cadenceWait, minDelayMs);
-        core.platform.asyncLater(this::scheduledGoalFetch, Math.max(1L, wait / 50L));
+        final int myEpoch = epoch.get();
+        goalTask = core.platform.asyncLater(() -> scheduledGoalFetch(myEpoch), Math.max(1L, wait / 50L));
     }
 
-    private void scheduledGoalFetch() {
+    private void scheduledGoalFetch(int myEpoch) {
+        goalTask = null;
+        if (myEpoch != epoch.get() || !core.platform.isEnabled()) {
+            goalScheduled.set(false);
+            return;
+        }
         goalAskedAgain = false;
         boolean applied = false;
         try {
@@ -153,9 +167,7 @@ final class StatsCache {
             } else {
                 goalFetchFailures++;
             }
-            // Asked again meanwhile, or the look that sets the goal's baseline failed (the API
-            // down at boot): retry with backoff unless key/403 prevents background fetches.
-            boolean canRetry = core.platform.isEnabled() && !core.testMode
+            boolean canRetry = myEpoch == epoch.get() && core.platform.isEnabled() && !core.testMode
                     && core.api.hasKey() && !core.poller.isSuspended() && !isForbidden();
             if (canRetry) {
                 if (goalAskedAgain) {
@@ -168,11 +180,26 @@ final class StatsCache {
         }
     }
 
-    // After a disable and enable of the same plugin object (PlugMan): the scheduled look was
-    // cancelled with the plugin, so its finally never cleared the claim.
     void resetGoalSchedule() {
         goalScheduled.set(false);
         goalAskedAgain = false;
+        Platform.Task gt = goalTask;
+        if (gt != null) {
+            gt.cancel();
+            goalTask = null;
+        }
+    }
+
+    void stop() {
+        epoch.incrementAndGet();
+        resetGoalSchedule();
+        Platform.Task jft = joinFlushTask;
+        if (jft != null) {
+            jft.cancel();
+            joinFlushTask = null;
+        }
+        serverFetching.set(false);
+        clear();
     }
 
     // Two reads of the goal can be in flight at once (the periodic refresh and a sale's), and
@@ -202,6 +229,7 @@ final class StatsCache {
             parsed.orders = KantoPayApi.optInt(g, "orders", 0);
             parsed.target = g.has("target") && !g.get("target").isJsonNull() ? optDouble(g, "target", 0) : null;
             parsed.progress = g.has("progress") && !g.get("progress").isJsonNull() ? optDouble(g, "progress", 0) : null;
+            formatGoal(parsed);
             synchronized (goalRequests) {
                 if (request < goalApplied) return true;   // a newer answer is already in
                 goalApplied = request;
@@ -216,15 +244,16 @@ final class StatsCache {
 
     // GET /server/goal, /server/top-customers, /server/recent-payments.
     // Each is independent: one failing must not blank the other two.
-    private void fetchServerWide() {
-        if (core.testMode || isBackgroundBlocked()) return;
-        fetchGoal(false);
-        if (isBackgroundBlocked()) return;
+    private boolean fetchServerWide() {
+        if (core.testMode || isBackgroundBlocked()) return false;
+        boolean anyOk = fetchGoal(false);
+        if (isBackgroundBlocked()) return anyOk;
 
         JsonObject t = getJson("/server/top-customers?metric=" + KantoPayApi.enc(cfg("top.metric", "spent"))
                 + "&period=" + KantoPayApi.enc(cfg("top.period", "all"))
                 + "&limit=" + cfgInt("top.limit", 10));
         if (t != null) {
+            anyOk = true;
             List<Customer> list = new ArrayList<>();
             for (JsonElement e : arr(t, "customers")) {
                 if (!e.isJsonObject()) continue;
@@ -233,6 +262,7 @@ final class StatsCache {
                 c.player = KantoPayApi.optString(o, "player", "");
                 c.orders = KantoPayApi.optInt(o, "orders", 0);
                 c.spent = optDouble(o, "spent", 0);
+                c.formattedSpent = money(c.spent);
                 list.add(c);
             }
             top = Collections.unmodifiableList(list);
@@ -241,6 +271,7 @@ final class StatsCache {
         JsonObject r = getJson("/server/recent-payments?period=" + KantoPayApi.enc(cfg("recent.period", "all"))
                 + "&limit=" + cfgInt("recent.limit", 10));
         if (r != null) {
+            anyOk = true;
             List<Payment> list = new ArrayList<>();
             for (JsonElement e : arr(r, "payments")) {
                 if (!e.isJsonObject()) continue;
@@ -249,13 +280,17 @@ final class StatsCache {
                 p.player = KantoPayApi.optString(o, "player", "");
                 p.product = KantoPayApi.optString(o, "product", "");
                 p.amount = optDouble(o, "amount", 0);
+                p.formattedAmount = money(p.amount);
                 p.method = KantoPayApi.optString(o, "method", "");
                 p.paidAt = KantoPayApi.optString(o, "paid_at", "");
                 list.add(p);
             }
             recent = Collections.unmodifiableList(list);
         }
-        core.platform.onStatsUpdated();
+        if (anyOk) {
+            core.platform.onStatsUpdated();
+        }
+        return anyOk;
     }
 
     void fetchServerWideAsync(Runnable onComplete) {
@@ -263,12 +298,14 @@ final class StatsCache {
             if (onComplete != null) core.platform.sync(onComplete);
             return;
         }
+        final int myEpoch = epoch.get();
         core.platform.async(() -> {
             try {
-                fetchServerWide();
-                serverFetchedAt = System.currentTimeMillis();
+                if (fetchServerWide() && myEpoch == epoch.get()) {
+                    serverFetchedAt = System.currentTimeMillis();
+                }
             } finally {
-                if (onComplete != null) core.platform.sync(onComplete);
+                if (onComplete != null && core.platform.isEnabled()) core.platform.sync(onComplete);
             }
         });
     }
@@ -353,9 +390,11 @@ final class StatsCache {
                 String name = KantoPayApi.optString(o, "player",
                         idx < chunk.size() ? chunk.get(idx) : null);
                 if (name == null || name.isEmpty()) continue;
+                if (!core.platform.isOnline(name)) continue;
                 String key = name.toLowerCase(Locale.ROOT);
                 PlayerStats ps = parsePlayerStats(o, now);
-                players.put(key, ps);
+                ps.formattedSpent = money(ps.spent);
+                putPlayerBounded(key, ps);
                 if (callbacks != null) {
                     JoinRequest req = callbacks.get(key);
                     if (req != null && req.onLoaded != null) {
@@ -401,19 +440,25 @@ final class StatsCache {
             if (schedule) joinFlushScheduled = true;
         }
         if (schedule) {
-            core.platform.asyncLater(this::flushJoinFetches, DeliveryPoller.JOIN_POLL_DELAY_TICKS);
+            final int myEpoch = epoch.get();
+            joinFlushTask = core.platform.asyncLater(() -> flushJoinFetches(myEpoch), DeliveryPoller.JOIN_POLL_DELAY_TICKS);
         }
     }
 
     void flushJoinFetches() {
+        flushJoinFetches(epoch.get());
+    }
+
+    private void flushJoinFetches(int myEpoch) {
         Map<String, JoinRequest> batch;
         synchronized (pendingJoins) {
             joinFlushScheduled = false;
+            joinFlushTask = null;
             if (pendingJoins.isEmpty()) return;
             batch = new java.util.LinkedHashMap<>(pendingJoins);
             pendingJoins.clear();
         }
-        if (!core.platform.isEnabled() || core.testMode || isBackgroundBlocked()) return;
+        if (myEpoch != epoch.get() || !core.platform.isEnabled() || core.testMode || isBackgroundBlocked()) return;
         List<JoinRequest> list = new ArrayList<>(batch.values());
         if (list.size() == 1 || !batchPlayersSupported) {
             for (JoinRequest req : list) {
@@ -467,11 +512,50 @@ final class StatsCache {
     PlayerStats fetchPlayer(String name) {
         if (core.testMode || (!enabled() && !core.platform.hasShop()) || name == null || name.isEmpty()) return null;
         if (isBackgroundBlocked()) return null;
+        final int myEpoch = epoch.get();
         JsonObject o = getJson("/server/players/" + KantoPayApi.enc(name), false);
-        if (o == null) return null;
+        if (o == null || myEpoch != epoch.get()) return null;
+        if (!core.platform.isOnline(name)) return null;
         PlayerStats s = parsePlayerStats(o, System.currentTimeMillis());
-        players.put(name.toLowerCase(Locale.ROOT), s);
+        s.formattedSpent = money(s.spent);
+        putPlayerBounded(name.toLowerCase(Locale.ROOT), s);
         return s;
+    }
+
+    private void putPlayerBounded(String key, PlayerStats s) {
+        int cap = Math.max(512, cfgInt("max-players", 100) * 4);
+        if (players.size() >= cap && !players.containsKey(key)) {
+            String oldestKey = null;
+            long oldestAt = Long.MAX_VALUE;
+            for (Map.Entry<String, PlayerStats> e : players.entrySet()) {
+                long at = e.getValue().fetchedAt;
+                if (at < oldestAt) {
+                    oldestAt = at;
+                    oldestKey = e.getKey();
+                }
+            }
+            if (oldestKey != null) players.remove(oldestKey);
+        }
+        players.put(key, s);
+    }
+
+    private void formatGoal(Goal g) {
+        if (g == null) return;
+        g.formattedRevenue = money(g.revenue);
+        if (g.target != null) {
+            g.formattedTarget = money(g.target);
+            g.formattedRemaining = money(Math.max(0, g.target - g.revenue));
+        } else {
+            g.formattedTarget = null;
+            g.formattedRemaining = null;
+        }
+        if (g.progress != null) {
+            g.formattedProgress = String.format(Locale.ROOT, "%.1f", g.progress);
+            g.formattedBar = bar(g.progress);
+        } else {
+            g.formattedProgress = null;
+            g.formattedBar = null;
+        }
     }
 
     static PlayerStats parsePlayerStats(JsonObject o, long nowMs) {
@@ -551,7 +635,12 @@ final class StatsCache {
     }
 
     void forget(String name) {
-        if (name != null) players.remove(name.toLowerCase(Locale.ROOT));
+        if (name == null) return;
+        String key = name.toLowerCase(Locale.ROOT);
+        players.remove(key);
+        synchronized (pendingJoins) {
+            pendingJoins.remove(key);
+        }
     }
 
     void clear() {
@@ -587,7 +676,10 @@ final class StatsCache {
 
     void cachePlayer(String name, PlayerStats stats) {
         if (name != null && stats != null) {
-            players.put(name.toLowerCase(Locale.ROOT), stats);
+            if (stats.formattedSpent == null) {
+                stats.formattedSpent = money(stats.spent);
+            }
+            putPlayerBounded(name.toLowerCase(Locale.ROOT), stats);
         }
     }
 
@@ -693,12 +785,18 @@ final class StatsCache {
         Double progress;    // null likewise; capped at 100 by the API
         String period = "";
         String currency = "";
+        String formattedRevenue;
+        String formattedTarget;
+        String formattedRemaining;
+        String formattedProgress;
+        String formattedBar;
     }
 
     static final class Customer {
         String player = "";
         int orders;
         double spent;
+        String formattedSpent;
     }
 
     static final class Payment {
@@ -707,6 +805,7 @@ final class StatsCache {
         double amount;
         String method = "";
         String paidAt = "";
+        String formattedAmount;
     }
 
     static final class RenewablePackage {
@@ -720,6 +819,7 @@ final class StatsCache {
         boolean found;
         int orders;
         double spent;
+        String formattedSpent;
         String firstPaidAt = "";
         String lastPaidAt = "";
         final Map<String, String> ownedProduct = new HashMap<>();   // cumulative_group -> product

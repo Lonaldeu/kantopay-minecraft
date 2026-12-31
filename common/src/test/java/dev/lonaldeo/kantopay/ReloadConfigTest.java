@@ -123,7 +123,7 @@ class ReloadConfigTest {
             pendingKeyChange.set(true);
             List<String> out2 = new ArrayList<>();
             core.reloadConfigOnly(out2::add);
-            assertEquals(3, configReloads.get());
+            assertEquals(2, configReloads.get());
             assertTrue(asyncCalls.get() > 0);
             assertTrue(core.testMode);
             assertTrue(out2.get(0).contains("reconnecting"));

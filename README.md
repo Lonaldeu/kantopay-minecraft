@@ -1,6 +1,6 @@
 # KantoPay
 
-Server plugins and mods (v3.13.0) for delivering [KantoPay](https://kantopay.com) store purchases, processing refunds and expiries, and opening in-game shop menus with QR Ph checkout.
+Server plugins and mods (v3.14.0) for delivering [KantoPay](https://kantopay.com) store purchases, processing refunds and expiries, and opening in-game shop menus with QR Ph checkout.
 
 Delivered order IDs are stored in `pending-acks.json` before acknowledging them back to the API, so rewards run once even across restarts or disconnects.
 

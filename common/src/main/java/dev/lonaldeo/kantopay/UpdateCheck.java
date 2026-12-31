@@ -18,6 +18,7 @@ final class UpdateCheck {
     private final KantoPayCore core;
     /** The newer version's number, or null while current, unknown, or not yet checked. */
     volatile String available;
+    private final java.util.concurrent.atomic.AtomicInteger epoch = new java.util.concurrent.atomic.AtomicInteger(0);
     private volatile Platform.Task recheckTask;
 
     UpdateCheck(KantoPayCore core) {
@@ -25,6 +26,7 @@ final class UpdateCheck {
     }
 
     synchronized void stop() {
+        epoch.incrementAndGet();
         Platform.Task t = recheckTask;
         recheckTask = null;
         if (t != null) t.cancel();
@@ -33,6 +35,7 @@ final class UpdateCheck {
     // Runs off the game thread (a network call). Every failure is swallowed at FINE: a check
     // that cannot run is not a problem, the plugin delivers without it.
     void run() {
+        final int myEpoch = epoch.get();
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new java.net.URI(core.api.baseUrl() + "/assets/plugin/version.json").toURL().openConnection();
@@ -44,6 +47,7 @@ final class UpdateCheck {
             conn.setReadTimeout(5000);
             if (conn.getResponseCode() != 200) return;
             JsonObject json = core.gson().fromJson(KantoPayApi.readStream(conn, conn.getInputStream()), JsonObject.class);
+            if (myEpoch != epoch.get() || !core.platform.isEnabled()) return;
             String latest = resolveLatestVersion(json, core.platform.serverType(), core.platform.mcVersion());
             String mine = core.platform.version();
             if (latest == null || mine == null) return;
@@ -62,9 +66,9 @@ final class UpdateCheck {
             core.log().fine("Update check skipped: " + e);
         } finally {
             if (conn != null) conn.disconnect();
-            if (core.platform.isEnabled()) {
+            if (myEpoch == epoch.get() && core.platform.isEnabled()) {
                 synchronized (this) {
-                    if (core.platform.isEnabled()) {
+                    if (myEpoch == epoch.get() && core.platform.isEnabled()) {
                         recheckTask = core.platform.asyncLater(this::run, RECHECK_TICKS);
                     }
                 }

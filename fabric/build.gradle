@@ -93,6 +93,7 @@ def jarName = "${variant}-Fabric-${mc}.jar"
 
 shadowJar {
     configurations = [project.configurations.shade]
+    exclude 'META-INF/maven/**'
     relocate 'org.yaml.snakeyaml', 'dev.lonaldeo.kantopay.libs.yaml'
 }
 

@@ -115,37 +115,39 @@ public final class KantoPayCore {
         acquireInstanceLock();
         testMode = api.apiKey().startsWith("kp_test_");
         acks.load();
-        // Before the poller: the first delivery must already have somewhere to be
-        // recorded, and an item delivery needs the catalog loaded to find its item.
         audit.open();
-        items.load();
-        entitlements.load();
-        loadRanRoots();
-        // Handshake async so we never block the game thread on enable.
+        if (deferPoller && platform.isEnabled()) {
+            // Defer larger catalog/ledger/roots disk reads off the main thread during server boot.
+            platform.async(() -> {
+                items.load();
+                entitlements.load();
+                loadRanRoots();
+            });
+        } else {
+            items.load();
+            entitlements.load();
+            loadRanRoots();
+        }
         platform.async(poller::handshake);
-        // Beside the handshake, not after it: a server whose key is wrong still learns it is
-        // running an old build.
         platform.async(updates::run);
-        // Tells the store what this server renames Bedrock players to, so a buyer's typed
-        // gamertag finds them at checkout. Optional everywhere: see Crossplay.
         platform.async(crossplay::onEnable);
-        // A fresh first look at the goal, so a goal met while this server was down is not
-        // celebrated late, and the sale that crosses it has a baseline to cross from.
         stats.resetGoalSchedule();
         celebrations.onEnable();
         if (platform.hasShop()) {
             shop.loadDiskCache();
-            shop.refresh();
+            if (deferPoller) {
+                platform.async(shop::refresh);
+            } else {
+                shop.refresh();
+            }
         }
         if (!deferPoller) {
             markServerReady();
         }
-        // Recover acks left un-confirmed by a previous run. These were already executed,
-        // so we must not re-dispatch them - only re-attempt the acknowledgment.
         if (!acks.isEmpty()) {
             log().info("Recovered " + acks.size() + " un-acknowledged delivery(s) from a previous run; "
                     + "they will NOT be re-executed, only re-acknowledged.");
-            platform.async(acks::flush);
+            if (api.hasKey()) platform.async(acks::flush);
         }
     }
 
@@ -160,6 +162,7 @@ public final class KantoPayCore {
     }
 
     private static final Object CONFIG_WRITE_LOCK = new Object();
+    private final Object ranRootsIoLock = new Object();
 
     /** Comment-preserving atomic update of {@code command-allowlist:} in a YAML config file. */
     public static boolean writeAllowlistToYaml(File file, java.util.Collection<String> roots) {
@@ -309,13 +312,15 @@ public final class KantoPayCore {
     public void lockCommands(String rawMode, Consumer<String> reply) {
         String mode = rawMode == null ? "" : rawMode.trim().toLowerCase(java.util.Locale.ROOT);
         if ("off".equals(mode) || "clear".equals(mode) || "disable".equals(mode)) {
-            boolean saved = platform.writeCommandAllowlist(java.util.Collections.emptyList());
-            if (!saved) {
-                platform.sync(() -> reply.accept("&cThis platform does not support writing command-allowlist to config.yml."));
-                return;
-            }
-            platform.async(this::reportServerCommands);
-            platform.sync(() -> reply.accept("&eCommand allowlist cleared (&fcommand-allowlist: []&e)."));
+            platform.async(() -> {
+                boolean saved = platform.writeCommandAllowlist(java.util.Collections.emptyList());
+                if (!saved) {
+                    platform.sync(() -> reply.accept("&cThis platform does not support writing command-allowlist to config.yml."));
+                    return;
+                }
+                reportServerCommands();
+                platform.sync(() -> reply.accept("&eCommand allowlist cleared (&fcommand-allowlist: []&e)."));
+            });
             return;
         }
         platform.async(() -> {
@@ -380,7 +385,7 @@ public final class KantoPayCore {
                     updated = pat.matcher(existing).replaceFirst(
                             java.util.regex.Matcher.quoteReplacement(replacement));
                 } else if (existing.isEmpty()) {
-                    updated = replacement + "\nconfig-version: 3\n";
+                    updated = replacement + "\nconfig-version: 6\n";
                 } else {
                     String nl = existing.contains("\r\n") ? "\r\n" : "\n";
                     updated = existing.endsWith("\n") ? existing + replacement + nl
@@ -429,14 +434,21 @@ public final class KantoPayCore {
         stream.stop();
         poller.stop();
         analytics.stop();
-        entitlements.save();
-        audit.close();
+        celebrations.stop();
+        crossplay.stop();
+        stats.stop();
+        shop.stop();
+        inputFlow.clear();
+        toldUpdate.clear();
+        toldWarning.clear();
+        toldSetup.clear();
         renewNotifiedAt.clear();
-        // Never block the server main thread on HTTP flushes during disable: pending acks are
-        // persisted atomically here and recovered/flushed asynchronously on next startup without
-        // re-executing commands. Telemetry is best-effort and flushes periodically while running.
+        entitlements.save();
         acks.save();
+        audit.close();
         releaseInstanceLock();
+        Floodgate.reset();
+        BedrockForms.reset();
     }
 
     synchronized void acquireInstanceLock() {
@@ -534,22 +546,29 @@ public final class KantoPayCore {
     public void reloadConfigOnly(Consumer<String> reply) {
         String prevKey = api.apiKey();
         boolean prevSse = config().getBoolean("sse-delivery", true);
+        String prevAuditSig = audit.currentSignature();
         platform.reloadConfigs();
-        testMode = api.apiKey().startsWith("kp_test_");
-        audit.open();
-        items.load();
-        entitlements.load();
         String configErr = config().readError();
         if (configErr != null && !configErr.isEmpty()) {
             if (reply != null) reply.accept("&cConfig error: " + configErr);
             return;
+        }
+        testMode = api.apiKey().startsWith("kp_test_");
+        if (!prevAuditSig.equals(audit.currentSignature())) {
+            audit.open();
+        }
+        items.load();
+        entitlements.load();
+        celebrations.onEnable();
+        if (platform.hasShop()) {
+            platform.onMenusUpdated(shop.menus());
         }
         if (!prevKey.equals(api.apiKey()) || prevSse != config().getBoolean("sse-delivery", true)) {
             if (reply != null) {
                 reply.accept(text("reload-config-reconnecting",
                         "&eAPI or SSE settings changed in config.yml - reconnecting..."));
             }
-            reload(reply);
+            applyFullReload(reply, false);
             return;
         }
         if (reply != null) {
@@ -558,37 +577,38 @@ public final class KantoPayCore {
         }
     }
 
-    // /kantopay reload: fresh config, fresh poller generation, fresh handshake. The stats
-    // cache is dropped too, so a changed period/target/limit takes effect now instead of
-    // at the end of the current refresh window.
-    //
-    // Once the handshake has answered, reply gets whether the key connected, on the
-    // platform's sync thread. Without that the seller read "reloaded" in green and believed
-    // the store was live until a buyer paid and got nothing.
     public void reload(Consumer<String> reply) {
         platform.reloadConfigs();
+        applyFullReload(reply, true);
+    }
+
+    private void applyFullReload(Consumer<String> reply, boolean reloadFiles) {
         testMode = api.apiKey().startsWith("kp_test_");
-        // The problem logged at startup would otherwise keep a still-wrong key quiet now.
         clearProblem();
         lastLoggedServerWarning = null;
         serverWarningLoggedAt = 0L;
         toldWarning.clear();
-        audit.open();   // config may have changed the file name, the format, or turned it off
-        items.load();   // and an operator may have hand-edited items.json
+        if (reloadFiles) {
+            audit.open();
+            items.load();
+            entitlements.load();
+        }
         poller.restart();
         stream.restart();
         platform.async(() -> {
             poller.handshake();
             List<String> lines = connectionLines();
-            platform.sync(() -> lines.forEach(reply));
+            if (reply != null) {
+                platform.sync(() -> lines.forEach(reply));
+            }
         });
-        // The reload is how a seller applies a changed floodgate-prefix, so re-report it.
         platform.async(crossplay::reportFloodgate);
         platform.async(this::reportServerCommands);
         stats.clear();
         renewNotifiedAt.clear();
-        // After clear(): the goal's first look after a reload only records (see Celebrations).
-        celebrations.onEnable();
+        if (reloadFiles) {
+            celebrations.onEnable();
+        }
         if (platform.hasShop()) {
             shop.loadDiskCache();
             shop.refresh();
@@ -936,13 +956,15 @@ public final class KantoPayCore {
         if (platform.isEnabled()) platform.async(this::saveRanRoots);
     }
 
-    private synchronized void saveRanRoots() {
-        try {
-            File dir = platform.dataFolder();
-            if (!dir.isDirectory() && !dir.mkdirs()) return;
-            Files.write(ranRootsFile().toPath(), new TreeSet<>(ranRoots), StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            log().fine("Could not write command-roots.txt: " + e.getMessage());
+    private void saveRanRoots() {
+        synchronized (ranRootsIoLock) {
+            try {
+                File dir = platform.dataFolder();
+                if (!dir.isDirectory() && !dir.mkdirs()) return;
+                Files.write(ranRootsFile().toPath(), new TreeSet<>(ranRoots), StandardCharsets.UTF_8);
+            } catch (Exception e) {
+                log().fine("Could not write command-roots.txt: " + e.getMessage());
+            }
         }
     }
 
@@ -1058,26 +1080,28 @@ public final class KantoPayCore {
                 return;
             }
             boolean envSet = api.hasEnvKey();
-            boolean saved = platform.writeApiKey(code);
-            if (envSet) {
-                api.setRuntimeKeyOverride(code);
-            }
-            if (!saved && !envSet) {
-                String msg = text("setup-key-manual",
-                        "&eThis platform cannot write config.yml automatically. Set KANTOPAY_API_KEY or paste api-key into config.yml, then run /kantopay reload.");
-                platform.sync(() -> reply.accept(msg));
-                return;
-            }
-            String msg = saved
-                    ? text("setup-key-saved",
-                            "&aAPI key saved to config.yml &7(tip: delete/avoid pasting live keys in shared console logs - pairing codes are safer)&a; checking connection...")
-                    : "&aAPI key activated for this session; checking connection...";
-            platform.sync(() -> {
-                reply.accept(msg);
+            platform.async(() -> {
+                boolean saved = platform.writeApiKey(code);
                 if (envSet) {
-                    reply.accept("&eNote: &fKANTOPAY_API_KEY &eenv var is set - using your new key now, but unset/update &fKANTOPAY_API_KEY &ebefore restarting.");
+                    api.setRuntimeKeyOverride(code);
                 }
-                reload(reply);
+                if (!saved && !envSet) {
+                    String msg = text("setup-key-manual",
+                            "&eThis platform cannot write config.yml automatically. Set KANTOPAY_API_KEY or paste api-key into config.yml, then run /kantopay reload.");
+                    platform.sync(() -> reply.accept(msg));
+                    return;
+                }
+                String msg = saved
+                        ? text("setup-key-saved",
+                                "&aAPI key saved to config.yml &7(tip: delete/avoid pasting live keys in shared console logs - pairing codes are safer)&a; checking connection...")
+                        : "&aAPI key activated for this session; checking connection...";
+                platform.sync(() -> {
+                    reply.accept(msg);
+                    if (envSet) {
+                        reply.accept("&eNote: &fKANTOPAY_API_KEY &eenv var is set - using your new key now, but unset/update &fKANTOPAY_API_KEY &ebefore restarting.");
+                    }
+                    applyFullReload(reply, !saved);
+                });
             });
             return;
         }
@@ -1131,7 +1155,7 @@ public final class KantoPayCore {
                     if (envSet) {
                         reply.accept("&eNote: &fKANTOPAY_API_KEY &eenv var is set - using your new key now, but unset/update &fKANTOPAY_API_KEY &ebefore restarting.");
                     }
-                    reload(reply);
+                    applyFullReload(reply, !saved);
                 });
             } catch (Exception e) {
                 String msg = Chat.fmt(text("setup-failed", "&cPairing failed: {reason}"),
@@ -1244,6 +1268,8 @@ public final class KantoPayCore {
 
     // True the first time this player is told about the newer build that is out now.
     boolean firstTimeTold(String name) {
+        if (name == null || name.isEmpty()) return false;
+        if (toldUpdate.size() > 2000) toldUpdate.clear();
         return toldUpdate.add(name.toLowerCase(java.util.Locale.ROOT) + "|" + updates.available);
     }
 

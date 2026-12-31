@@ -480,9 +480,10 @@ final class ShopData {
                 && cp.cumulativeGroup != null && !cp.cumulativeGroup.isEmpty()) {
             StatsCache.PlayerStats ps = core.stats.player(viewerName);
             if (ps != null && ps.found) {
-                Double cr = ps.creditByGroup.get(cp.cumulativeGroup);
+                String gk = cp.cumulativeGroup.toLowerCase(Locale.ROOT);
+                Double cr = ps.creditByGroup.get(gk);
                 if (cr != null && cr > 0) groupCredit = cr;
-                String ownedName = ps.ownedProduct.get(cp.cumulativeGroup);
+                String ownedName = ps.ownedProduct.get(gk);
                 alreadyOwned = (effNum > 0 && groupCredit >= effNum - 0.005)
                         || (cp.name != null && cp.name.equalsIgnoreCase(ownedName));
             }

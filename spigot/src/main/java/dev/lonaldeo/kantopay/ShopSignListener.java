@@ -28,6 +28,18 @@ final class ShopSignListener implements Listener {
     static final String HEADER_SHOP = "§8[§6Shop§8]";
     private static final long CLICK_DEBOUNCE_MS = 500L;
 
+    private static final int MAX_CLICK_CACHE = 256;
+    private static final java.lang.reflect.Method SIGN_GET_SIDE = findMethod(SignChangeEvent.class, "getSide");
+    private static final java.lang.reflect.Method SIGN_SET_WAXED = findMethod(Sign.class, "setWaxed", boolean.class);
+
+    private static java.lang.reflect.Method findMethod(Class<?> cls, String name, Class<?>... params) {
+        try {
+            return cls.getMethod(name, params);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private final KantoPayPlugin plugin;
     private final ConcurrentHashMap<UUID, Long> lastClickMs = new ConcurrentHashMap<>();
 
@@ -35,9 +47,43 @@ final class ShopSignListener implements Listener {
         this.plugin = plugin;
     }
 
+    void forgetPlayer(UUID uuid) {
+        if (uuid != null) lastClickMs.remove(uuid);
+    }
+
+    void clear() {
+        lastClickMs.clear();
+    }
+
+    static boolean isBackSide(SignChangeEvent event) {
+        if (SIGN_GET_SIDE == null) return false;
+        try {
+            Object side = SIGN_GET_SIDE.invoke(event);
+            return side != null && "BACK".equals(String.valueOf(side));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static void tryWaxSign(KantoPayPlugin plugin, Block block) {
+        if (SIGN_SET_WAXED == null || block == null) return;
+        org.bukkit.Location loc = block.getLocation();
+        plugin.syncForLocation(loc, () -> {
+            if (!block.getType().name().contains("SIGN")) return;
+            org.bukkit.block.BlockState st = block.getState();
+            if (!(st instanceof Sign)) return;
+            try {
+                SIGN_SET_WAXED.invoke(st, Boolean.TRUE);
+                st.update(false, false);
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     @SuppressWarnings("deprecation") // getLine/setLine works across 1.8..1.21.11
     public void onSignChange(SignChangeEvent event) {
+        if (isBackSide(event)) return;
         String raw0 = event.getLine(0);
         if (raw0 == null) return;
         String clean0 = strip(raw0);
@@ -82,6 +128,7 @@ final class ShopSignListener implements Listener {
                 event.setLine(2, "§7Click to open");
             }
         }
+        tryWaxSign(plugin, event.getBlock());
         player.sendMessage(Chat.color("&aKantoPay shop sign created! &7Players can right-click it to open the store."));
     }
 
@@ -95,8 +142,10 @@ final class ShopSignListener implements Listener {
             // Pre-1.9 Bukkit has no off-hand
         }
         Block block = event.getClickedBlock();
-        if (block == null || !(block.getState() instanceof Sign)) return;
-        Sign sign = (Sign) block.getState();
+        if (block == null || !block.getType().name().contains("SIGN")) return;
+        org.bukkit.block.BlockState state = block.getState();
+        if (!(state instanceof Sign)) return;
+        Sign sign = (Sign) state;
         String line0 = sign.getLine(0);
         if (!HEADER_KANTOPAY.equals(line0) && !HEADER_SHOP.equals(line0)) return;
 
@@ -106,6 +155,9 @@ final class ShopSignListener implements Listener {
         Player player = event.getPlayer();
         long now = System.currentTimeMillis();
         UUID uuid = player.getUniqueId();
+        if (lastClickMs.size() > MAX_CLICK_CACHE) {
+            lastClickMs.entrySet().removeIf(e -> now - e.getValue() > 10_000L);
+        }
         Long prev = lastClickMs.get(uuid);
         if (prev != null && now - prev < CLICK_DEBOUNCE_MS) return;
         lastClickMs.put(uuid, now);

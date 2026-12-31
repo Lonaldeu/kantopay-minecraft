@@ -32,10 +32,18 @@ final class Chat {
         return s == null ? "" : s.replace("§", "").replace("&", "");
     }
 
+    private static final java.util.regex.Pattern TAGS = java.util.regex.Pattern.compile("<[^<>]*>");
+
     static boolean isHttpUrl(String s) {
         if (s == null) return false;
-        String l = s.toLowerCase(Locale.ROOT);
-        return l.startsWith("http://") || l.startsWith("https://");
+        String t = s.trim();
+        String l = t.toLowerCase(Locale.ROOT);
+        if (!l.startsWith("http://") && !l.startsWith("https://")) return false;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c <= ' ' || c == 0x7F) return false;
+        }
+        return true;
     }
 
     // The heuristic both platforms use to decide between MiniMessage and legacy codes.
@@ -50,7 +58,7 @@ final class Chat {
     // of the URL, not a color, and that line is real MiniMessage.
     static boolean hasLegacyCodes(String s) {
         if (s.indexOf('§') >= 0) return true;
-        String outside = s.replaceAll("<[^<>]*>", "");
+        String outside = TAGS.matcher(s).replaceAll("");
         for (int i = 0; i + 1 < outside.length(); i++) {
             if (outside.charAt(i) == '&'
                     && "0123456789abcdefklmnorx#".indexOf(Character.toLowerCase(outside.charAt(i + 1))) >= 0) {

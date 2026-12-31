@@ -56,6 +56,7 @@ tasks.jar {
 tasks.shadowJar {
     archiveClassifier.set("")
     archiveFileName.set("$variant-Velocity.jar")
+    exclude("META-INF/maven/**")
     relocate("org.yaml.snakeyaml", "dev.lonaldeo.kantopay.libs.yaml")
 }
 

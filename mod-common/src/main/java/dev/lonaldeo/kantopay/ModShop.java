@@ -67,6 +67,9 @@ final class ModShop {
                     "{seconds}", String.valueOf((ACTION_COOLDOWN_MS - (now - last)) / 1000 + 1)));
             return false;
         }
+        if (actionCooldown.size() > 256) {
+            actionCooldown.entrySet().removeIf(e -> now - e.getValue() >= ACTION_COOLDOWN_MS);
+        }
         actionCooldown.put(key, now);
         return true;
     }
@@ -80,8 +83,12 @@ final class ModShop {
         if (core.stats.player(viewerName) == null && core.shop.needsJoinPlayerStats()) {
             core.stats.warmPlayerAsync(viewerName);
         }
+        CommandSourceStack src = player.createCommandSourceStack();
         if (BedrockForms.openMenu(core, viewerName, player.getUUID().toString(),
-                menu, core.shop.catalog(), menuActions(viewerName, menu))) {
+                menu, core.shop.catalog(), menuActions(viewerName, menu),
+                ModPerms.has(src, "kantopay.buy", true),
+                ModPerms.has(src, "kantopay.cart", true),
+                ModPerms.has(src, "kantopay.gift", true))) {
             return;
         }
         int rows = Math.max(1, Math.min(6, menu.rows));
@@ -99,10 +106,10 @@ final class ModShop {
         String rawTitle = ShopData.expandPlaceholders(core, viewerName, menu.name, null);
         Component title = ModText.legacy(RichText.toLegacy(rawTitle == null ? "" : rawTitle));
 
-        ModGuiCompat.openLockedChest(player, rows, title, container, slotId -> {
+        ModGuiCompat.openLockedChest(player, rows, title, container, (slotId, rightClick) -> {
             ShopData.Slot entry = bySlot.get(slotId);
             if (entry == null) return;
-            handleMenuClick(player, menu.id, entry);
+            handleMenuClick(player, menu.id, entry, rightClick);
         });
     }
 
@@ -140,7 +147,7 @@ final class ModShop {
                 "{product}", RichText.literal(product.name == null ? "" : product.name));
         Component title = ModText.legacy(RichText.toLegacy(titleStr));
 
-        ModGuiCompat.openLockedChest(player, rows, title, container, slotId -> {
+        ModGuiCompat.openLockedChest(player, rows, title, container, (slotId, rightClick) -> {
             if (slotId == backSlot) {
                 platform.playSound(player, "UI_BUTTON_CLICK");
                 platform.sync(() -> {
@@ -153,8 +160,22 @@ final class ModShop {
             if (variantId != null) {
                 platform.playSound(player, "UI_BUTTON_CLICK");
                 platform.sync(() -> {
-                    player.closeContainer();
-                    startPurchase(player, product.id, variantId);
+                    if (rightClick) {
+                        if (!ModPerms.has(player.createCommandSourceStack(), "kantopay.cart", true)) {
+                            player.sendSystemMessage(ModText.of(core.text("no-permission", "&cYou don't have permission.")));
+                            return;
+                        }
+                        player.closeContainer();
+                        addToCart(player, product, variantId);
+                    } else {
+                        if (!ModPerms.has(player.createCommandSourceStack(), "kantopay.buy", true)) {
+                            player.closeContainer();
+                            player.sendSystemMessage(ModText.of(core.text("no-permission", "&cYou don't have permission.")));
+                            return;
+                        }
+                        player.closeContainer();
+                        startPurchase(player, product.id, variantId);
+                    }
                 });
             }
         });
@@ -167,6 +188,10 @@ final class ModShop {
                 platform.sync(() -> {
                     ServerPlayer live = platform.player(playerName);
                     if (live == null) return;
+                    if (!ModPerms.has(live.createCommandSourceStack(), "kantopay.buy", true)) {
+                        live.sendSystemMessage(ModText.of(platform.core.text("no-permission", "&cYou don't have permission.")));
+                        return;
+                    }
                     if (variantId == null && !cp.variants.isEmpty()) {
                         openVariantMenu(live, cp, currentMenu != null ? currentMenu.id : null);
                     } else {
@@ -195,7 +220,12 @@ final class ModShop {
             public void runCommands(List<String> commands) {
                 platform.sync(() -> {
                     ServerPlayer live = platform.player(playerName);
-                    if (live != null) runMenuCommands(live, commands);
+                    if (live == null) return;
+                    if (!ModPerms.has(live.createCommandSourceStack(), "kantopay.buy", true)) {
+                        live.sendSystemMessage(ModText.of(platform.core.text("no-permission", "&cYou don't have permission.")));
+                        return;
+                    }
+                    runMenuCommands(live, commands);
                 });
             }
 
@@ -209,10 +239,35 @@ final class ModShop {
         };
     }
 
-    private void handleMenuClick(ServerPlayer p, String parentMenuId, ShopData.Slot entry) {
+    private void handleMenuClick(ServerPlayer p, String parentMenuId, ShopData.Slot entry, boolean rightClick) {
         KantoPayCore core = platform.core;
+        CommandSourceStack src = p.createCommandSourceStack();
         if ("product".equals(entry.type) && entry.productId != null) {
             platform.playSound(p, "UI_BUTTON_CLICK");
+            if (rightClick) {
+                if (!ModPerms.has(src, "kantopay.cart", true)) {
+                    platform.sync(() -> p.sendSystemMessage(ModText.of(core.text("no-permission", "&cYou don't have permission."))));
+                    return;
+                }
+                ShopData.CatalogProduct cp = core.shop.catalog().get(entry.productId);
+                if (cp == null) return;
+                if (!cp.variants.isEmpty()) {
+                    platform.sync(() -> openVariantMenu(p, cp, parentMenuId));
+                } else {
+                    platform.sync(() -> {
+                        p.closeContainer();
+                        addToCart(p, cp, null);
+                    });
+                }
+                return;
+            }
+            if (!ModPerms.has(src, "kantopay.buy", true)) {
+                platform.sync(() -> {
+                    p.closeContainer();
+                    p.sendSystemMessage(ModText.of(core.text("no-permission", "&cYou don't have permission.")));
+                });
+                return;
+            }
             ShopData.CatalogProduct cp = core.shop.catalog().get(entry.productId);
             if (cp != null && !cp.variants.isEmpty()) {
                 platform.sync(() -> openVariantMenu(p, cp, parentMenuId));
@@ -224,6 +279,13 @@ final class ModShop {
             }
         } else if ("menu".equals(entry.type) && entry.menuId != null) {
             platform.playSound(p, "UI_BUTTON_CLICK");
+            if (!ModPerms.has(src, "kantopay.buy", true)) {
+                platform.sync(() -> {
+                    p.closeContainer();
+                    p.sendSystemMessage(ModText.of(core.text("no-permission", "&cYou don't have permission.")));
+                });
+                return;
+            }
             ShopData.Menu target = core.shop.findById(entry.menuId);
             platform.sync(() -> {
                 if (target != null) {
@@ -236,6 +298,13 @@ final class ModShop {
         } else if ("item".equals(entry.type)) {
             boolean acted = runSlotAction(p, entry.action);
             if (entry.commands != null && !entry.commands.isEmpty()) {
+                if (!ModPerms.has(src, "kantopay.buy", true)) {
+                    platform.sync(() -> {
+                        p.closeContainer();
+                        p.sendSystemMessage(ModText.of(core.text("no-permission", "&cYou don't have permission.")));
+                    });
+                    return;
+                }
                 if (!acted) {
                     platform.playSound(p, "UI_BUTTON_CLICK");
                     platform.sync(p::closeContainer);
@@ -248,6 +317,7 @@ final class ModShop {
     private boolean runSlotAction(ServerPlayer p, String action) {
         if (action == null || action.trim().isEmpty()) return false;
         String act = action.trim().toLowerCase(Locale.ROOT);
+        CommandSourceStack src = p.createCommandSourceStack();
         switch (act) {
             case "close":
                 platform.playSound(p, "UI_BUTTON_CLICK");
@@ -255,6 +325,13 @@ final class ModShop {
                 return true;
             case "discord_link":
                 platform.playSound(p, "UI_BUTTON_CLICK");
+                if (!ModPerms.has(src, "kantopay.link", true)) {
+                    platform.sync(() -> {
+                        p.closeContainer();
+                        p.sendSystemMessage(ModText.of(platform.core.text("no-permission", "&cYou don't have permission.")));
+                    });
+                    return true;
+                }
                 platform.sync(() -> {
                     p.closeContainer();
                     linkDiscord(p.createCommandSourceStack(), p);
@@ -262,6 +339,13 @@ final class ModShop {
                 return true;
             case "store_link":
                 platform.playSound(p, "UI_BUTTON_CLICK");
+                if (!ModPerms.has(src, "kantopay.link", true)) {
+                    platform.sync(() -> {
+                        p.closeContainer();
+                        p.sendSystemMessage(ModText.of(platform.core.text("no-permission", "&cYou don't have permission.")));
+                    });
+                    return true;
+                }
                 platform.sync(() -> {
                     p.closeContainer();
                     sendStoreLinkOnly(p);
@@ -269,16 +353,30 @@ final class ModShop {
                 return true;
             case "purchases":
                 platform.playSound(p, "UI_BUTTON_CLICK");
+                if (!ModPerms.has(src, "kantopay.purchases", true)) {
+                    platform.sync(() -> {
+                        p.closeContainer();
+                        p.sendSystemMessage(ModText.of(platform.core.text("no-permission", "&cYou don't have permission.")));
+                    });
+                    return true;
+                }
                 platform.sync(() -> {
                     p.closeContainer();
-                    CommandSourceStack src = p.createCommandSourceStack();
-                    if (!checkActionCooldown(src, p.getScoreboardName())) return;
-                    src.sendSuccess(() -> ModText.of(platform.core.text("purchases-looking", "&7Looking up purchases...")), false);
-                    showPurchases(src, p.getScoreboardName());
+                    CommandSourceStack s = p.createCommandSourceStack();
+                    if (!checkActionCooldown(s, p.getScoreboardName())) return;
+                    s.sendSuccess(() -> ModText.of(platform.core.text("purchases-looking", "&7Looking up purchases...")), false);
+                    showPurchases(s, p.getScoreboardName());
                 });
                 return true;
             case "redeliver":
                 platform.playSound(p, "UI_BUTTON_CLICK");
+                if (!ModPerms.has(src, "kantopay.redeliver", true)) {
+                    platform.sync(() -> {
+                        p.closeContainer();
+                        p.sendSystemMessage(ModText.of(platform.core.text("no-permission", "&cYou don't have permission.")));
+                    });
+                    return true;
+                }
                 platform.sync(() -> {
                     p.closeContainer();
                     redeliver(p.createCommandSourceStack(), p.getScoreboardName());
@@ -286,6 +384,13 @@ final class ModShop {
                 return true;
             case "cart":
                 platform.playSound(p, "UI_BUTTON_CLICK");
+                if (!ModPerms.has(src, "kantopay.cart", true)) {
+                    platform.sync(() -> {
+                        p.closeContainer();
+                        p.sendSystemMessage(ModText.of(platform.core.text("no-permission", "&cYou don't have permission.")));
+                    });
+                    return true;
+                }
                 platform.sync(() -> {
                     p.closeContainer();
                     openCart(p);
@@ -293,6 +398,13 @@ final class ModShop {
                 return true;
             case "codes":
                 platform.playSound(p, "UI_BUTTON_CLICK");
+                if (!ModPerms.has(src, "kantopay.buy", true)) {
+                    platform.sync(() -> {
+                        p.closeContainer();
+                        p.sendSystemMessage(ModText.of(platform.core.text("no-permission", "&cYou don't have permission.")));
+                    });
+                    return true;
+                }
                 platform.sync(() -> {
                     p.closeContainer();
                     startCodePrompt(p);
@@ -727,7 +839,7 @@ final class ModShop {
                 .replace("{count}", String.valueOf(core.shop.cartCount(name)));
         Component title = ModText.legacy(RichText.toLegacy(titleStr));
 
-        ModGuiCompat.openLockedChest(player, rows, title, container, slotId -> {
+        ModGuiCompat.openLockedChest(player, rows, title, container, (slotId, rightClick) -> {
             if (slotId == backSlot) {
                 platform.playSound(player, "UI_BUTTON_CLICK");
                 platform.sync(() -> {
@@ -746,6 +858,11 @@ final class ModShop {
             if (!items.isEmpty() && slotId == checkoutSlot) {
                 platform.playSound(player, "UI_BUTTON_CLICK");
                 platform.sync(() -> {
+                    if (!ModPerms.has(player.createCommandSourceStack(), "kantopay.buy", true)) {
+                        player.closeContainer();
+                        player.sendSystemMessage(ModText.of(core.text("no-permission", "&cYou don't have permission.")));
+                        return;
+                    }
                     player.closeContainer();
                     checkoutCart(player);
                 });
@@ -887,7 +1004,9 @@ final class ModShop {
     }
 
     private void scheduleQrWatch(String key, ActiveQr entry) {
+        if (!platform.isEnabled()) return;
         platform.asyncLater(() -> platform.sync(() -> {
+            if (!platform.isEnabled()) return;
             ActiveQr current = activeQr.get(key);
             if (current != entry) return;
             ServerPlayer p = platform.player(key);
@@ -921,6 +1040,15 @@ final class ModShop {
         actionCooldown.remove(key);
         ActiveQr entry = activeQr.remove(key);
         if (entry != null && entry.expiry != null) entry.expiry.cancel();
+    }
+
+    void clear() {
+        for (ActiveQr entry : activeQr.values()) {
+            if (entry != null && entry.expiry != null) entry.expiry.cancel();
+        }
+        activeQr.clear();
+        redeliverCooldown.clear();
+        actionCooldown.clear();
     }
 
     // Lists & Discord Linking
@@ -1169,6 +1297,9 @@ final class ModShop {
             sendLine(to, Chat.fmt(core.text("redeliver-cooldown", "&7Please wait {seconds}s before trying again."),
                     "{seconds}", String.valueOf((REDELIVER_COOLDOWN_MS - (now - last)) / 1000 + 1)));
             return;
+        }
+        if (redeliverCooldown.size() > 256) {
+            redeliverCooldown.entrySet().removeIf(e -> now - e.getValue() >= REDELIVER_COOLDOWN_MS);
         }
         redeliverCooldown.put(key, now);
         sendLine(to, core.text("redeliver-checking", "&7Checking for undelivered purchases..."));

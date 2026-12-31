@@ -31,7 +31,7 @@ final class JavaInputFlow {
         final String singleCodeKind;
         final Map<String, String> collected = new LinkedHashMap<>();
         int index;
-        long updatedAt;
+        volatile long updatedAt;
 
         Session(String productName, List<ShopData.CheckoutInput> inputs, Consumer<Map<String, String>> onComplete) {
             this.productName = productName;
@@ -82,11 +82,21 @@ final class JavaInputFlow {
 
     private final Map<String, Session> active = new ConcurrentHashMap<>();
 
+    private void pruneExpiredIfLarge() {
+        if (active.size() <= 64) return;
+        active.entrySet().removeIf(e -> e.getValue().isExpired());
+    }
+
+    void clear() {
+        active.clear();
+    }
+
     Session startCheckoutInputs(String playerName, ShopData.CatalogProduct product,
                                 Consumer<Map<String, String>> onComplete) {
         if (playerName == null || playerName.isEmpty() || product == null || product.checkoutInputs.isEmpty()) {
             return null;
         }
+        pruneExpiredIfLarge();
         Session s = new Session(product.name == null ? product.id : product.name,
                 product.checkoutInputs, onComplete);
         active.put(playerName.toLowerCase(Locale.ROOT), s);
@@ -95,13 +105,14 @@ final class JavaInputFlow {
 
     Session startCodePrompt(String playerName, String kind, Consumer<String> onCode) {
         if (playerName == null || playerName.isEmpty() || onCode == null) return null;
+        pruneExpiredIfLarge();
         Session s = new Session(kind == null ? "code" : kind, onCode);
         active.put(playerName.toLowerCase(Locale.ROOT), s);
         return s;
     }
 
     boolean hasActive(String playerName) {
-        if (playerName == null || playerName.isEmpty()) return false;
+        if (active.isEmpty() || playerName == null || playerName.isEmpty()) return false;
         String key = playerName.toLowerCase(Locale.ROOT);
         Session s = active.get(key);
         if (s == null) return false;
@@ -191,7 +202,7 @@ final class JavaInputFlow {
     private static String normalizeAnswer(ShopData.CheckoutInput ci, String raw) {
         if ("skip".equalsIgnoreCase(raw) || "-".equals(raw)) return "";
         String t = ci.type == null ? "text" : ci.type.trim().toLowerCase(Locale.ROOT);
-        if ("checkbox".equals(t) || "boolean".equals(t) || "bool".equals(t)) {
+        if ("checkbox".equals(t) || "boolean".equals(t) || "bool".equals(t) || "toggle".equals(t)) {
             if ("yes".equalsIgnoreCase(raw) || "y".equalsIgnoreCase(raw) || "1".equals(raw) || "on".equalsIgnoreCase(raw) || "true".equalsIgnoreCase(raw)) {
                 return "true";
             }
@@ -199,7 +210,7 @@ final class JavaInputFlow {
                 return "false";
             }
         }
-        if ("select".equals(t) && !ci.options.isEmpty()) {
+        if (("select".equals(t) || "dropdown".equals(t)) && !ci.options.isEmpty()) {
             for (String opt : ci.options) {
                 if (opt != null && opt.equalsIgnoreCase(raw)) return opt;
             }
@@ -215,7 +226,7 @@ final class JavaInputFlow {
             return "&c" + Chat.sanitize(label) + " is required.";
         }
         if (effective.isEmpty()) return null;
-        if ("checkbox".equals(t) || "boolean".equals(t) || "bool".equals(t)) {
+        if ("checkbox".equals(t) || "boolean".equals(t) || "bool".equals(t) || "toggle".equals(t)) {
             if (!"true".equals(effective) && !"false".equals(effective)) {
                 return "&cEnter true/false or yes/no for &f" + Chat.sanitize(label) + "&c.";
             }
@@ -229,7 +240,7 @@ final class JavaInputFlow {
             if (!EMAIL_RE.matcher(effective).matches()) {
                 return "&cPlease enter a valid email address for &f" + Chat.sanitize(label) + "&c.";
             }
-        } else if ("select".equals(t) && !ci.options.isEmpty()) {
+        } else if (("select".equals(t) || "dropdown".equals(t)) && !ci.options.isEmpty()) {
             boolean found = false;
             for (String opt : ci.options) {
                 if (opt != null && opt.equalsIgnoreCase(effective)) {

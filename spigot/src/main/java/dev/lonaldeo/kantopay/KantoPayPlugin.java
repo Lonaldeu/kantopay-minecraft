@@ -14,7 +14,9 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
+import org.bukkit.event.inventory.InventoryOpenEvent;
 import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerItemHeldEvent;
@@ -52,7 +54,16 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
 
     // Cached config.yml parsed once per load/reload (with jar defaults layered underneath).
     private volatile FileConfiguration mainCfg;
-    private FileConfiguration defaultMainCfg;
+    private static volatile FileConfiguration defaultMainCfg;
+    private final String cachedServerType = detectServerType();
+    private final java.util.Set<java.util.UUID> openGuiViewers =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+    private ShopSignListener shopSignListener;
+
+    private static volatile java.lang.reflect.Method MM_INSTANCE;
+    private static volatile java.lang.reflect.Method MM_DESERIALIZE;
+    private static volatile java.lang.reflect.Method PLAYER_SEND_COMPONENT;
+    private static volatile boolean adventureChecked;
     // messages.yml and celebrations.yml (loaded alongside config.yml; reloaded on /kantopay reload).
     private volatile FileConfiguration messagesCfg;
     private volatile FileConfiguration celebrationsCfg;
@@ -96,7 +107,8 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
         loadMainConfig();
         loadAuxConfigs();
         Bukkit.getPluginManager().registerEvents(this, this);
-        Bukkit.getPluginManager().registerEvents(new ShopSignListener(this), this);
+        shopSignListener = new ShopSignListener(this);
+        Bukkit.getPluginManager().registerEvents(shopSignListener, this);
         Bukkit.getPluginManager().registerEvents(leaderboardSigns, this);
         try {
             SpigotSwapHandGuard.register(this);
@@ -120,20 +132,64 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
         Bukkit.getServicesManager().register(dev.lonaldeo.kantopay.api.KantoPayAPI.class,
                 new ApiService(this), this, org.bukkit.plugin.ServicePriority.Normal);
         core.enable(true);
-        dynamicCommands.syncMenus(core.shop.menus());
-        leaderboardSigns.load();
+        dynamicCommands.syncMenus(core.shop.menus(), true);
+        async(leaderboardSigns::load);
         bossBars.load();
+        asyncLater(() -> {
+            try {
+                com.cryptomorin.xseries.XMaterial.STONE.parseMaterial();
+                com.cryptomorin.xseries.XSound.UI_BUTTON_CLICK.parseSound();
+            } catch (Throwable ignored) {
+            }
+        }, 40L);
         sync(core::markServerReady);
     }
 
     @Override
     public void onDisable() {
+        if (!FoliaScheduler.PRESENT) {
+            for (java.util.UUID id : new ArrayList<>(openGuiViewers)) {
+                Player p = Bukkit.getPlayer(id);
+                if (p != null && p.isOnline()) {
+                    try {
+                        p.closeInventory();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+        openGuiViewers.clear();
         dynamicCommands.unregisterAll();
-        leaderboardSigns.clearCache();
+        leaderboardSigns.clearAll();
         bossBars.clearAll();
         qrMap.clearAll();
+        if (shopSignListener != null) {
+            shopSignListener.clear();
+            shopSignListener = null;
+        }
+        commands.clearCooldowns();
+        shop.clearCooldowns();
+        CelebrationEffects.clearTrackedFireworks();
+        ItemBrowserGui.clearPreviewCache();
         unregisterPlaceholders();
         core.disable();
+        try {
+            Bukkit.getServicesManager().unregisterAll(this);
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (FoliaScheduler.PRESENT) {
+                FoliaScheduler.cancelTasks(this);
+            } else {
+                Bukkit.getScheduler().cancelTasks(this);
+            }
+        } catch (Throwable ignored) {
+        }
+        warnedDynamicRoots.clear();
+        recentBedrockByBareName.clear();
+        mainCfg = null;
+        messagesCfg = null;
+        celebrationsCfg = null;
         getLogger().info("KantoPay plugin disabled!");
     }
 
@@ -170,12 +226,29 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
 
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
-        String name = event.getPlayer().getName();
-        bossBars.onPlayerQuit(event.getPlayer());
-        qrMap.dismiss(event.getPlayer());
+        Player p = event.getPlayer();
+        String name = p.getName();
+        openGuiViewers.remove(p.getUniqueId());
+        if (shopSignListener != null) shopSignListener.forgetPlayer(p.getUniqueId());
+        bossBars.onPlayerQuit(p);
+        qrMap.dismissOnQuit(p);
         commands.forgetPlayer(name);
         shop.forgetPlayer(name);
         core.onPlayerQuit(name);
+    }
+
+    @EventHandler
+    public void onInventoryOpen(InventoryOpenEvent event) {
+        if (event.getInventory().getHolder() instanceof KantoPayGui && event.getPlayer() instanceof Player) {
+            openGuiViewers.add(event.getPlayer().getUniqueId());
+        }
+    }
+
+    @EventHandler
+    public void onInventoryClose(InventoryCloseEvent event) {
+        if (event.getPlayer() instanceof Player) {
+            openGuiViewers.remove(event.getPlayer().getUniqueId());
+        }
     }
 
     @EventHandler
@@ -234,7 +307,8 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
     // is near it, which under a roof is the buyer; see CelebrationEffects.FIREWORK_TAG.
     @EventHandler(ignoreCancelled = true)
     public void onCelebrationFireworkDamage(EntityDamageByEntityEvent event) {
-        if (event.getDamager() instanceof Firework && event.getDamager().hasMetadata(CelebrationEffects.FIREWORK_TAG)) {
+        if (event.getDamager() instanceof Firework
+                && CelebrationEffects.isTrackedFirework(event.getDamager().getUniqueId())) {
             event.setCancelled(true);
         }
     }
@@ -258,6 +332,7 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
             if (cg.isBack(raw)) {
                 playClickSound(p);
                 p.closeInventory();
+                if (!p.hasPermission("kantopay.buy")) return;
                 ShopData.Menu main = ShopService.mainMenu(shop.menus());
                 if (main != null) syncFor(p, () -> { if (p.isOnline()) shop.openMenu(p, main); });
                 return;
@@ -270,6 +345,10 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
             }
             if (cg.isPromo(raw)) {
                 playClickSound(p);
+                if (!p.hasPermission("kantopay.buy")) {
+                    send(p, "no-permission", "&cYou don't have permission.");
+                    return;
+                }
                 ShopEngine.BuyerSession sess = core.shop.existingSession(p.getName());
                 boolean hasPromo = sess != null && sess.promoCode != null && !sess.promoCode.isEmpty();
                 if (event.isRightClick() && hasPromo) {
@@ -288,6 +367,10 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
             }
             if (cg.isGiftCard(raw)) {
                 playClickSound(p);
+                if (!p.hasPermission("kantopay.buy")) {
+                    send(p, "no-permission", "&cYou don't have permission.");
+                    return;
+                }
                 ShopEngine.BuyerSession sess = core.shop.existingSession(p.getName());
                 boolean hasGc = sess != null && sess.giftCardCode != null && !sess.giftCardCode.isEmpty();
                 if (event.isRightClick() && hasGc) {
@@ -426,7 +509,7 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
             if (pg.isBack(raw)) {
                 playClickSound(p);
                 p.closeInventory();
-                if (pg.isSelf()) {
+                if (pg.isSelf() && p.hasPermission("kantopay.buy")) {
                     ShopData.Menu main = ShopService.mainMenu(shop.menus());
                     if (main != null) syncFor(p, () -> { if (p.isOnline()) shop.openMenu(p, main); });
                 }
@@ -563,12 +646,17 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
             int raw = event.getRawSlot();
             if (raw == TopGui.REFRESH_SLOT) {
                 playClickSound(p);
+                if (!shop.checkActionCooldown(p)) return;
                 p.sendMessage(Chat.color("&7Refreshing leaderboard..."));
                 core.stats.fetchServerWideAsync(() -> syncFor(p, () -> {
                     if (p.isOnline()) p.openInventory(TopGui.build(this, p).getInventory());
                 }));
             } else if (raw == TopGui.BACK_SLOT || raw == TopGui.STORE_SLOT) {
                 playClickSound(p);
+                if (!p.hasPermission("kantopay.buy")) {
+                    p.closeInventory();
+                    return;
+                }
                 ShopData.Menu main = ShopService.mainMenu(shop.menus());
                 if (main != null) openLater(p, main);
                 else {
@@ -755,6 +843,10 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
                 playClickSound(p);
                 if (!canBuy(p)) return;
                 if (event.isRightClick()) {
+                    if (!p.hasPermission("kantopay.cart")) {
+                        send(p, "no-permission", "&cYou don't have permission.");
+                        return;
+                    }
                     ShopData.CatalogProduct cp = shop.catalog().get(vm.productId());
                     if (cp != null) {
                         p.closeInventory();
@@ -790,6 +882,10 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
                     if (p.isOnline()) shop.openVariantMenu(p, cp, parentId);
                 });
             } else if (cp != null && event.isRightClick()) {
+                if (!p.hasPermission("kantopay.cart")) {
+                    send(p, "no-permission", "&cYou don't have permission.");
+                    return;
+                }
                 p.closeInventory();
                 shop.addToCart(p, cp, null);
             } else {
@@ -798,6 +894,7 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
             }
         } else if ("menu".equals(entry.type) && entry.menuId != null) {
             playClickSound(p);
+            if (!canBuy(p)) return;
             ShopData.Menu target = shop.findById(entry.menuId);
             if (target != null) {
                 openLater(p, target);
@@ -805,11 +902,17 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
                 send(p, "menu-not-found", "&cThat menu is unavailable.");
             }
         } else if ("item".equals(entry.type)) {
+            if (entry.action != null && "close".equalsIgnoreCase(entry.action.trim())) {
+                runSlotAction(p, entry.action);
+                return;
+            }
             boolean hasAction = entry.action != null && !entry.action.trim().isEmpty();
             boolean hasCmds = entry.commands != null && !entry.commands.isEmpty();
-            if ((hasAction || hasCmds) && !canBuy(p)) {
-                send(p, "no-permission", "&cYou don't have permission.");
+            if (hasCmds && !canBuy(p)) {
                 return;
+            }
+            if (hasAction && !hasCmds && !p.hasPermission("kantopay.buy")) {
+                // Allow permission-checked actions (cart, purchases, claim, top, etc.) to run.
             }
             boolean acted = runSlotAction(p, entry.action);
             if (hasCmds) {
@@ -1022,7 +1125,10 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
     @Override
     public boolean writeApiKey(String apiKey) {
         boolean ok = KantoPayCore.writeApiKeyToYaml(new File(getDataFolder(), "config.yml"), apiKey);
-        if (ok) reloadConfigs();
+        if (ok) {
+            if (Bukkit.isPrimaryThread()) reloadConfigs();
+            else sync(this::reloadConfigs);
+        }
         return ok;
     }
 
@@ -1055,19 +1161,32 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
     @Override
     public boolean writeCommandAllowlist(java.util.Collection<String> roots) {
         boolean ok = KantoPayCore.writeAllowlistToYaml(new File(getDataFolder(), "config.yml"), roots);
-        if (ok) reloadConfigs();
+        if (ok) {
+            if (Bukkit.isPrimaryThread()) reloadConfigs();
+            else sync(this::reloadConfigs);
+        }
         return ok;
     }
 
     boolean writeGoalBar(boolean enabled) {
-        boolean ok = KantoPayCore.writeBooleanToYaml(new File(getDataFolder(), "config.yml"), "goal-bar", enabled);
-        if (ok) loadMainConfig();
-        return ok;
+        FileConfiguration current = mainCfg;
+        if (current != null) {
+            current.set("goal-bar", enabled);
+        }
+        final File cfgFile = new File(getDataFolder(), "config.yml");
+        if (isEnabled()) {
+            async(() -> KantoPayCore.writeBooleanToYaml(cfgFile, "goal-bar", enabled));
+            return true;
+        }
+        return KantoPayCore.writeBooleanToYaml(cfgFile, "goal-bar", enabled);
     }
 
-    // By the classes each one adds; Bukkit.getName() says "CraftBukkit" on Spigot too.
     @Override
     public String serverType() {
+        return cachedServerType;
+    }
+
+    private static String detectServerType() {
         if (FoliaScheduler.PRESENT) return "Folia";
         if (hasClass("io.papermc.paper.configuration.Configuration") || hasClass("com.destroystokyo.paper.PaperConfig")) {
             return "Paper";
@@ -1118,19 +1237,21 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
 
     @Override
     public void async(Runnable task) {
+        if (!isEnabled()) return;
         if (FoliaScheduler.PRESENT) FoliaScheduler.async(this, task);
         else Bukkit.getScheduler().runTaskAsynchronously(this, task);
     }
 
-    // The main thread, or on Folia the global region (where console commands run).
     @Override
     public void sync(Runnable task) {
+        if (!isEnabled()) return;
         if (FoliaScheduler.PRESENT) FoliaScheduler.global(this, task);
         else Bukkit.getScheduler().runTask(this, task);
     }
 
     @Override
     public Task asyncLater(Runnable task, long delayTicks) {
+        if (!isEnabled()) return () -> {};
         if (FoliaScheduler.PRESENT) return FoliaScheduler.asyncLater(this, task, delayTicks);
         final BukkitTask t = Bukkit.getScheduler().runTaskLaterAsynchronously(this, task, Math.max(1L, delayTicks));
         return t::cancel;
@@ -1138,22 +1259,23 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
 
     @Override
     public void syncLater(Runnable task, long delayTicks) {
+        if (!isEnabled()) return;
         if (FoliaScheduler.PRESENT) FoliaScheduler.globalLater(this, task, delayTicks);
         else Bukkit.getScheduler().runTaskLater(this, task, Math.max(1L, delayTicks));
     }
 
-    // Work that touches one player (opening an inventory). On Folia only that player's
-    // region thread may do it; everywhere else it is just the main thread.
     void syncFor(Player player, Runnable task) {
         syncFor(player, task, null);
     }
 
     void syncFor(Player player, Runnable task, Runnable retired) {
+        if (!isEnabled()) return;
         if (FoliaScheduler.PRESENT) FoliaScheduler.entity(this, player, task, retired);
         else Bukkit.getScheduler().runTask(this, task);
     }
 
     void syncForLocation(org.bukkit.Location loc, Runnable task) {
+        if (!isEnabled()) return;
         if (FoliaScheduler.PRESENT) FoliaScheduler.region(this, loc, task);
         else Bukkit.getScheduler().runTask(this, task);
     }
@@ -1273,15 +1395,29 @@ public class KantoPayPlugin extends JavaPlugin implements Listener, Platform {
         Player p = player == null ? null : Bukkit.getPlayerExact(player);
         if (p == null || text == null) return;
         if (Chat.looksLikeMiniMessage(text)) {
-            try {
-                Class<?> miniMessageClass = Class.forName("net.kyori.adventure.text.minimessage.MiniMessage");
-                Object miniMessage = miniMessageClass.getMethod("miniMessage").invoke(null);
-                Object component = miniMessageClass.getMethod("deserialize", String.class).invoke(miniMessage, text);
-                p.getClass().getMethod("sendMessage", Class.forName("net.kyori.adventure.text.Component"))
-                        .invoke(p, component);
-                return;
-            } catch (Exception ignored) {
-                // Fall through to legacy
+            if (!adventureChecked) {
+                synchronized (KantoPayPlugin.class) {
+                    if (!adventureChecked) {
+                        try {
+                            Class<?> mmCls = Class.forName("net.kyori.adventure.text.minimessage.MiniMessage");
+                            Class<?> compCls = Class.forName("net.kyori.adventure.text.Component");
+                            MM_INSTANCE = mmCls.getMethod("miniMessage");
+                            MM_DESERIALIZE = mmCls.getMethod("deserialize", String.class);
+                            PLAYER_SEND_COMPONENT = Player.class.getMethod("sendMessage", compCls);
+                        } catch (Throwable ignored) {
+                        }
+                        adventureChecked = true;
+                    }
+                }
+            }
+            if (MM_INSTANCE != null && MM_DESERIALIZE != null && PLAYER_SEND_COMPONENT != null) {
+                try {
+                    Object mm = MM_INSTANCE.invoke(null);
+                    Object component = MM_DESERIALIZE.invoke(mm, text);
+                    PLAYER_SEND_COMPONENT.invoke(p, component);
+                    return;
+                } catch (Throwable ignored) {
+                }
             }
         }
         p.sendMessage(Text.fit(RichText.toLegacy(text)));

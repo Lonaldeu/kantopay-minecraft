@@ -61,6 +61,41 @@ final class BedrockForms {
     private BedrockForms() {
     }
 
+    static synchronized void reset() {
+        classAbsent = false;
+        methodsReady = false;
+        getFloodgateApi = null;
+        getFloodgatePlayer = null;
+        sendForm = null;
+        simpleBuilder = null;
+        simpleTitle = null;
+        simpleContent = null;
+        simpleButton = null;
+        simpleButtonImage = null;
+        formImageTypeUrl = null;
+        simpleHandler = null;
+        simpleBuild = null;
+        simpleClickedId = null;
+        customBuilder = null;
+        customTitle = null;
+        customInput = null;
+        customDropdown = null;
+        customToggle = null;
+        customHandler = null;
+        customBuild = null;
+        customAsInput = null;
+        customAsDropdown = null;
+        customAsToggle = null;
+        modalBuilder = null;
+        modalTitle = null;
+        modalContent = null;
+        modalButton1 = null;
+        modalButton2 = null;
+        modalHandler = null;
+        modalBuild = null;
+        modalClickedButtonId = null;
+    }
+
     private static synchronized boolean init() {
         if (methodsReady) return true;
         if (classAbsent) return false;
@@ -154,6 +189,12 @@ final class BedrockForms {
 
     static boolean openMenu(KantoPayCore core, String playerName, String uuid, ShopData.Menu menu,
                             Map<String, ShopData.CatalogProduct> catalog, MenuActions actions) {
+        return openMenu(core, playerName, uuid, menu, catalog, actions, true, true, true);
+    }
+
+    static boolean openMenu(KantoPayCore core, String playerName, String uuid, ShopData.Menu menu,
+                            Map<String, ShopData.CatalogProduct> catalog, MenuActions actions,
+                            boolean canBuy, boolean canCart, boolean canGift) {
         if (!isBedrockFormPlayer(core, uuid) || menu == null) return false;
         Object fgPlayer = resolvePlayer(uuid);
         if (fgPlayer == null) return false;
@@ -164,12 +205,13 @@ final class BedrockForms {
             List<String> icons = new ArrayList<>();
             for (ShopData.Slot s : menu.layout) {
                 if ("product".equals(s.type) && s.productId != null) {
+                    if (!canBuy) continue;
                     ShopData.CatalogProduct cp = catalog.get(s.productId);
                     if (cp == null) continue;
                     String title = s.name != null && !ShopData.isBlankItemName(s.name)
                             ? RichText.toLegacy(ShopData.expandPlaceholders(core, playerName, s.name, null))
-                            : RichText.literal(cp.name == null ? "Item" : cp.name);
-                    String price = ShopEngine.displayPrice(core, playerName, cp);
+                            : Chat.sanitize(cp.name == null ? "Item" : cp.name);
+                    String price = RichText.toLegacy(ShopEngine.displayPrice(core, playerName, cp));
                     labels.add(title + "\n§a" + price);
                     icons.add(validUrl(cp.imageUrl));
                     entries.add(s);
@@ -192,17 +234,17 @@ final class BedrockForms {
                 }
             }
 
-            ShopEngine.BuyerSession session = core.shop.session(playerName);
+            ShopEngine.BuyerSession session = core.shop.existingSession(playerName);
             StringBuilder info = new StringBuilder();
-            info.append("§7Store: §f").append(RichText.literal(core.storeName));
+            info.append("§7Store: §f").append(Chat.sanitize(core.storeName));
             if (session != null && session.promoCode != null) {
-                info.append("\n§aCode: §f").append(session.promoCode);
+                info.append("\n§aCode: §f").append(Chat.sanitize(session.promoCode));
             }
             if (session != null && session.giftCardCode != null) {
-                info.append("\n§aGift card: §f").append(session.giftCardCode);
+                info.append("\n§aGift card: §f").append(Chat.sanitize(session.giftCardCode));
             }
             if (session != null && session.giftRecipient != null) {
-                info.append("\n§eGifting to: §f").append(session.giftRecipient);
+                info.append("\n§eGifting to: §f").append(Chat.sanitize(session.giftRecipient));
             }
 
             Object builder = simpleBuilder.invoke(null);
@@ -217,13 +259,16 @@ final class BedrockForms {
                     simpleButton.invoke(builder, lbl);
                 }
             }
-            final int cartCount = core.shop.cartCount(playerName);
-            final int cartBtnIdx = cartCount > 0 ? entries.size() : -1;
+            final int cartCount = canCart ? core.shop.cartCount(playerName) : 0;
+            final int cartBtnIdx = (canCart && cartCount > 0) ? entries.size() : -1;
             if (cartBtnIdx >= 0) {
                 simpleButton.invoke(builder, "§aShopping Cart (" + cartCount + ")");
             }
-            final int codesBtnIdx = cartBtnIdx >= 0 ? entries.size() + 1 : entries.size();
-            simpleButton.invoke(builder, "§bCodes, Gift Cards & Gifting");
+            final boolean showCodesBtn = canBuy || canGift;
+            final int codesBtnIdx = showCodesBtn ? (cartBtnIdx >= 0 ? entries.size() + 1 : entries.size()) : -1;
+            if (showCodesBtn) {
+                simpleButton.invoke(builder, canGift ? "§bCodes, Gift Cards & Gifting" : "§bPromo & Gift Card Codes");
+            }
 
             final Consumer<Object> handler = response -> {
                 try {
@@ -232,14 +277,15 @@ final class BedrockForms {
                         core.platform.sync(() -> actions.runAction("cart"));
                         return;
                     }
-                    if (idx == codesBtnIdx) {
-                        core.platform.sync(() -> openCodesAndGiftForm(core, playerName, uuid, menu, actions));
+                    if (codesBtnIdx >= 0 && idx == codesBtnIdx) {
+                        core.platform.sync(() -> openCodesAndGiftForm(core, playerName, uuid, menu, actions, canBuy, canGift));
                         return;
                     }
                     if (idx < 0 || idx >= entries.size()) return;
                     ShopData.Slot slot = entries.get(idx);
                     core.platform.sync(() -> {
                         if ("product".equals(slot.type) && slot.productId != null) {
+                            if (!canBuy) return;
                             ShopData.CatalogProduct cp = catalog.get(slot.productId);
                             if (cp != null) actions.buyProduct(cp, null);
                         } else if ("menu".equals(slot.type) && slot.menuId != null) {
@@ -250,6 +296,7 @@ final class BedrockForms {
                                 actions.runAction(slot.action);
                             }
                             if (slot.commands != null && !slot.commands.isEmpty()) {
+                                if (!canBuy) return;
                                 actions.runCommands(slot.commands);
                             }
                         }
@@ -274,12 +321,12 @@ final class BedrockForms {
 
         try {
             Object builder = simpleBuilder.invoke(null);
-            simpleTitle.invoke(builder, "Choose: " + RichText.literal(product.name == null ? "" : product.name));
+            simpleTitle.invoke(builder, "Choose: " + Chat.sanitize(product.name == null ? "" : product.name));
             simpleContent.invoke(builder, "§7Tap an option below to start checkout.");
             for (ShopData.Variant v : product.variants) {
                 String p = v.effectiveAmount != null ? v.effectiveAmount : v.amount;
-                String lbl = RichText.literal(v.name == null ? "Option" : v.name)
-                        + (p != null ? "\n§a" + p : "");
+                String lbl = Chat.sanitize(v.name == null ? "Option" : v.name)
+                        + (p != null ? "\n§a" + Chat.sanitize(p) : "");
                 simpleButton.invoke(builder, lbl);
             }
             final int backIdx = parentMenu != null ? product.variants.size() : -1;
@@ -309,33 +356,43 @@ final class BedrockForms {
     }
 
     private static void openCodesAndGiftForm(KantoPayCore core, String playerName, String uuid,
-                                             ShopData.Menu returnMenu, MenuActions actions) {
-        openCodesAndGiftForm(core, playerName, uuid, () -> {
+                                             ShopData.Menu returnMenu, MenuActions actions,
+                                             boolean canBuy, boolean canGift) {
+        openCodesAndGiftForm(core, playerName, uuid, canBuy, canGift, () -> {
             if (returnMenu != null) core.platform.sync(() -> actions.reopenMenu(returnMenu));
         });
     }
 
     private static void openCodesAndGiftForm(KantoPayCore core, String playerName, String uuid,
-                                             Runnable onDone) {
+                                             boolean canBuy, boolean canGift, Runnable onDone) {
         Object fgPlayer = resolvePlayer(uuid);
         if (fgPlayer == null) return;
-        ShopEngine.BuyerSession s = core.shop.session(playerName);
+        ShopEngine.BuyerSession s = core.shop.existingSession(playerName);
         String curPromo = s != null && s.promoCode != null ? s.promoCode : "";
         String curCard = s != null && s.giftCardCode != null ? s.giftCardCode : "";
         String curGift = s != null && s.giftRecipient != null ? s.giftRecipient : "";
         try {
             Object builder = customBuilder.invoke(null);
-            customTitle.invoke(builder, "Codes & Gifting");
-            // Keep components strictly ordered 0, 1, 2 with no extra label elements so indices stay invariant.
-            customInput.invoke(builder, "Promo or creator code (optional)", "Code or clear", curPromo);
-            customInput.invoke(builder, "Gift card code (optional)", "XXXX-XXXX-XXXX-XXXX or clear", curCard);
-            customInput.invoke(builder, "Gift recipient (optional)", "Player name (blank = self)", curGift);
+            customTitle.invoke(builder, canGift ? "Codes & Gifting" : "Promo & Gift Cards");
+            int nextIdx = 0;
+            final int promoIdx = canBuy ? nextIdx++ : -1;
+            if (promoIdx >= 0) {
+                customInput.invoke(builder, "Promo or creator code (optional)", "Code or clear", curPromo);
+            }
+            final int cardIdx = canBuy ? nextIdx++ : -1;
+            if (cardIdx >= 0) {
+                customInput.invoke(builder, "Gift card code (optional)", "XXXX-XXXX-XXXX-XXXX or clear", curCard);
+            }
+            final int giftIdx = canGift ? nextIdx++ : -1;
+            if (giftIdx >= 0) {
+                customInput.invoke(builder, "Gift recipient (optional)", "Player name (blank = self)", curGift);
+            }
             final Consumer<Object> handler = response -> {
                 try {
-                    String promo = asInput(response, 0);
-                    String card = asInput(response, 1);
-                    String gift = asInput(response, 2);
-                    handleFormCodes(core, playerName, promo, card, gift, onDone);
+                    String promo = promoIdx >= 0 ? asInput(response, promoIdx) : null;
+                    String card = cardIdx >= 0 ? asInput(response, cardIdx) : null;
+                    String gift = giftIdx >= 0 ? asInput(response, giftIdx) : null;
+                    handleFormCodes(core, playerName, promo, card, gift, canBuy, canGift, onDone);
                 } catch (Throwable ignored) {
                 }
             };
@@ -346,12 +403,15 @@ final class BedrockForms {
     }
 
     private static void handleFormCodes(KantoPayCore core, String playerName, String promo,
-                                        String card, String gift, Runnable finish) {
-        core.shop.setGiftRecipient(playerName, gift);
+                                        String card, String gift, boolean canBuy, boolean canGift,
+                                        Runnable finish) {
+        if (canGift && gift != null) {
+            core.shop.setGiftRecipient(playerName, gift);
+        }
         core.platform.async(() -> {
-            if (promo != null) {
+            if (canBuy && promo != null) {
                 String trimmed = promo.trim();
-                ShopEngine.BuyerSession cur = core.shop.session(playerName);
+                ShopEngine.BuyerSession cur = core.shop.existingSession(playerName);
                 String prev = cur != null && cur.promoCode != null ? cur.promoCode : "";
                 if (!trimmed.equals(prev)) {
                     String[] msg = new String[2];
@@ -360,9 +420,9 @@ final class BedrockForms {
                     if (line != null && !line.isEmpty()) core.platform.sync(() -> core.platform.sendMessage(playerName, line));
                 }
             }
-            if (card != null) {
+            if (canBuy && card != null) {
                 String trimmed = card.trim();
-                ShopEngine.BuyerSession cur = core.shop.session(playerName);
+                ShopEngine.BuyerSession cur = core.shop.existingSession(playerName);
                 String prev = cur != null && cur.giftCardCode != null ? cur.giftCardCode : "";
                 if (!trimmed.equals(prev)) {
                     String[] msg = new String[2];
@@ -385,7 +445,7 @@ final class BedrockForms {
         try {
             StringBuilder body = new StringBuilder();
             if (res.productName != null && !res.productName.isEmpty()) {
-                body.append("§fItem: §e").append(RichText.literal(res.productName)).append("\n");
+                body.append("§fItem: §e").append(Chat.sanitize(res.productName)).append("\n");
             }
             if (res.amount != null && !res.amount.isEmpty()) {
                 body.append("§fTotal: §a").append(Chat.sanitize(res.amount)).append("\n");
@@ -416,7 +476,7 @@ final class BedrockForms {
             Object builder = modalBuilder.invoke(null);
             modalTitle.invoke(builder, "Confirm Gift");
             modalContent.invoke(builder, "§e" + Chat.sanitize(recipient) + " §7has never joined this server.\n"
-                    + "Double-check the spelling before buying §f" + RichText.literal(productName) + "§7 for them.");
+                    + "Double-check the spelling before buying §f" + Chat.sanitize(productName) + "§7 for them.");
             modalButton1.invoke(builder, "§aConfirm Gift");
             modalButton2.invoke(builder, "§cCancel");
             final Consumer<Object> handler = response -> {
@@ -444,11 +504,11 @@ final class BedrockForms {
         if (fgPlayer == null) return false;
         try {
             Object builder = customBuilder.invoke(null);
-            customTitle.invoke(builder, RichText.literal(cp.name == null ? "Checkout" : cp.name));
+            customTitle.invoke(builder, Chat.sanitize(cp.name == null ? "Checkout" : cp.name));
             final List<ShopData.CheckoutInput> ordered = new ArrayList<>(cp.checkoutInputs);
             final List<String> kinds = new ArrayList<>(ordered.size());
             for (ShopData.CheckoutInput in : ordered) {
-                String lbl = RichText.literal(in.label != null ? in.label : in.key) + (in.required ? " *" : "");
+                String lbl = Chat.sanitize(in.label != null ? in.label : in.key) + (in.required ? " *" : "");
                 String type = in.type == null ? "text" : in.type.toLowerCase(java.util.Locale.ROOT);
                 if (("select".equals(type) || "dropdown".equals(type)) && !in.options.isEmpty() && customDropdown != null) {
                     int defIdx = in.defaultValue != null ? Math.max(0, in.options.indexOf(in.defaultValue)) : 0;
@@ -482,7 +542,7 @@ final class BedrockForms {
                         }
                         if (in.required && (val == null || val.trim().isEmpty())) {
                             core.platform.sync(() -> core.platform.sendMessage(playerName,
-                                    "&cPlease fill in &f" + RichText.literal(in.label != null ? in.label : in.key) + "&c."));
+                                    "&cPlease fill in &f" + Chat.sanitize(in.label != null ? in.label : in.key) + "&c."));
                             return;
                         }
                         if (val != null && !val.trim().isEmpty()) {
@@ -503,6 +563,12 @@ final class BedrockForms {
 
     static boolean openCart(KantoPayCore core, String playerName, String uuid,
                             Runnable onCheckout, Runnable onOpenStore, Runnable onOpenGiftPicker) {
+        return openCart(core, playerName, uuid, onCheckout, onOpenStore, onOpenGiftPicker, true, true);
+    }
+
+    static boolean openCart(KantoPayCore core, String playerName, String uuid,
+                            Runnable onCheckout, Runnable onOpenStore, Runnable onOpenGiftPicker,
+                            boolean canBuy, boolean canGift) {
         if (!isBedrockFormPlayer(core, uuid)) return false;
         Object fgPlayer = resolvePlayer(uuid);
         if (fgPlayer == null) return false;
@@ -517,14 +583,14 @@ final class BedrockForms {
             List<String> itemLabels = new ArrayList<>(items.size());
             for (ShopEngine.CartItem ci : items) {
                 ShopData.CatalogProduct cp = catalog.get(ci.productId);
-                String name = cp != null && cp.name != null ? RichText.literal(cp.name) : ci.productId;
+                String name = cp != null && cp.name != null ? Chat.sanitize(cp.name) : ci.productId;
                 String rawUnit = cp != null
                         ? (cp.effectiveAmount != null && !cp.effectiveAmount.isEmpty() ? cp.effectiveAmount : cp.amount)
                         : null;
                 if (cp != null && ci.variantId != null) {
                     for (ShopData.Variant v : cp.variants) {
                         if (ci.variantId.equals(v.id)) {
-                            name += " (" + RichText.literal(v.name) + ")";
+                            name += " (" + Chat.sanitize(v.name) + ")";
                             String eff = v.effectiveAmount != null && !v.effectiveAmount.isEmpty()
                                     ? v.effectiveAmount : v.amount;
                             if (eff != null && !eff.isEmpty()) rawUnit = eff;
@@ -563,37 +629,41 @@ final class BedrockForms {
             simpleContent.invoke(builder, body.toString());
 
             final List<Runnable> actions = new ArrayList<>();
-            if (!items.isEmpty()) {
+            if (!items.isEmpty() && canBuy) {
                 simpleButton.invoke(builder, "§a§lCheckout Cart" + (estStr != null ? "\n§7Est. " + estStr : ""));
                 actions.add(() -> {
                     if (onCheckout != null) core.platform.sync(onCheckout);
                 });
+            }
+            if (!items.isEmpty()) {
                 for (int i = 0; i < items.size(); i++) {
                     final int idx = i;
                     final String itemTitle = itemLabels.get(i).replace('\n', ' ');
                     simpleButton.invoke(builder, itemLabels.get(i));
                     actions.add(() -> openCartItemEditForm(core, playerName, uuid, idx, itemTitle,
-                            onCheckout, onOpenStore, onOpenGiftPicker));
+                            onCheckout, onOpenStore, onOpenGiftPicker, canBuy, canGift));
                 }
             }
-            simpleButton.invoke(builder, "§bPromo / Gift Card Codes");
-            actions.add(() -> openCodesAndGiftForm(core, playerName, uuid, () ->
-                    core.platform.sync(() -> openCart(core, playerName, uuid, onCheckout, onOpenStore, onOpenGiftPicker))));
-            simpleButton.invoke(builder, "§dGift this Cart");
-            actions.add(() -> {
-                if (onOpenGiftPicker != null) core.platform.sync(onOpenGiftPicker);
-            });
+            if (canBuy) {
+                simpleButton.invoke(builder, "§bPromo / Gift Card Codes");
+                actions.add(() -> openCodesAndGiftForm(core, playerName, uuid, true, canGift, () ->
+                        core.platform.sync(() -> openCart(core, playerName, uuid, onCheckout, onOpenStore, onOpenGiftPicker, canBuy, canGift))));
+            }
+            if (canGift && onOpenGiftPicker != null) {
+                simpleButton.invoke(builder, "§dGift this Cart");
+                actions.add(() -> core.platform.sync(onOpenGiftPicker));
+            }
             if (!items.isEmpty()) {
                 simpleButton.invoke(builder, "§cClear Cart");
                 actions.add(() -> {
                     core.shop.clearCart(playerName);
-                    core.platform.sync(() -> openCart(core, playerName, uuid, onCheckout, onOpenStore, onOpenGiftPicker));
+                    core.platform.sync(() -> openCart(core, playerName, uuid, onCheckout, onOpenStore, onOpenGiftPicker, canBuy, canGift));
                 });
             }
-            simpleButton.invoke(builder, "§7<- Back to Store");
-            actions.add(() -> {
-                if (onOpenStore != null) core.platform.sync(onOpenStore);
-            });
+            if (onOpenStore != null && canBuy) {
+                simpleButton.invoke(builder, "§7<- Back to Store");
+                actions.add(() -> core.platform.sync(onOpenStore));
+            }
 
             final Consumer<Object> handler = response -> {
                 try {
@@ -614,7 +684,8 @@ final class BedrockForms {
 
     private static void openCartItemEditForm(KantoPayCore core, String playerName, String uuid,
                                              int cartIndex, String itemTitle,
-                                             Runnable onCheckout, Runnable onOpenStore, Runnable onOpenGiftPicker) {
+                                             Runnable onCheckout, Runnable onOpenStore, Runnable onOpenGiftPicker,
+                                             boolean canBuy, boolean canGift) {
         Object fgPlayer = resolvePlayer(uuid);
         if (fgPlayer == null) return;
         try {
@@ -631,7 +702,7 @@ final class BedrockForms {
                     if (btn == 0) core.shop.adjustCartQty(playerName, cartIndex, 1);
                     else if (btn == 1) core.shop.adjustCartQty(playerName, cartIndex, -1);
                     else if (btn == 2) core.shop.removeFromCart(playerName, cartIndex);
-                    core.platform.sync(() -> openCart(core, playerName, uuid, onCheckout, onOpenStore, onOpenGiftPicker));
+                    core.platform.sync(() -> openCart(core, playerName, uuid, onCheckout, onOpenStore, onOpenGiftPicker, canBuy, canGift));
                 } catch (Throwable ignored) {
                 }
             };

@@ -17,16 +17,22 @@ import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Append-only local delivery log next to pending-acks.json. Format follows the file
  * extension: .log/.txt (text), .json (JSONL), or .db/.sqlite (SQLite when JDBC exists,
- * otherwise text fallback). Errors are logged once and never block acknowledgments.
+ * otherwise text fallback). All disk and SQLite operations run on a single serialized
+ * background daemon thread so the server main thread never blocks on fsync or rotation.
  */
 final class AuditLog {
 
     private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final int RECENT_CAP = 45;
+    private static final int QUEUE_CAP = 2048;
 
     static final class Entry {
         final String time;
@@ -55,14 +61,24 @@ final class AuditLog {
 
     private final KantoPayCore core;
     private final java.util.ArrayDeque<Entry> recent = new java.util.ArrayDeque<>(RECENT_CAP);
+    private final LinkedBlockingQueue<Runnable> queue = new LinkedBlockingQueue<>(QUEUE_CAP);
+    private final Object workerLock = new Object();
+    private final AtomicLong lastDropWarnMs = new AtomicLong(0L);
 
+    private Thread worker;
+    private volatile boolean accepting = false;
+    private volatile boolean workerRunning = false;
+    private volatile String activeSignature = "";
+    private volatile long generation = 0L;
+
+    // Owned exclusively by the writer thread.
     private Mode mode = Mode.OFF;
     private File file;
-    private Writer writer;      // text + json
-    private Connection db;      // sqlite
+    private Writer writer;
+    private Connection db;
     private PreparedStatement insert;
     private long writtenBytes;
-    private int openEpoch = 0;
+    private int maxMb = 10;
 
     AuditLog(KantoPayCore core) {
         this.core = core;
@@ -70,51 +86,252 @@ final class AuditLog {
 
     private enum Mode { OFF, TEXT, JSON, SQLITE }
 
-    // Lifecycle - open on enable, reopen on reload, close on disable
-
-    synchronized void open() {
-        close();
+    String currentSignature() {
+        if (core == null) return "";
         Platform.Config cfg = core.config();
-        if (!cfg.getBoolean("audit.enabled", true)) {
-            mode = Mode.OFF;
-            return;
-        }
+        boolean en = cfg.getBoolean("audit.enabled", true);
         String name = cfg.getString("audit.file", "audit.log");
         if (name == null || name.trim().isEmpty()) name = "audit.log";
-        // A path, not just a name, would let a delivery write outside the plugin folder;
-        // the file always lives beside the plugin's own state.
         name = new File(name.trim()).getName();
+        int mb = cfg.getInt("audit.max-mb", 10);
+        return en + "|" + name + "|" + mb;
+    }
 
-        String ext = name.contains(".") ? name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT) : "";
+    void open() {
+        if (core == null) return;
+        Platform.Config cfg = core.config();
+        boolean enabled = cfg.getBoolean("audit.enabled", true);
+        String rawName = cfg.getString("audit.file", "audit.log");
+        if (rawName == null || rawName.trim().isEmpty()) rawName = "audit.log";
+        // A path, not just a name, would let a delivery write outside the plugin folder.
+        final String name = new File(rawName.trim()).getName();
+        final int configuredMaxMb = cfg.getInt("audit.max-mb", 10);
+        final File folder = core.platform.dataFolder();
+        final String sig = enabled + "|" + name + "|" + configuredMaxMb;
+        activeSignature = sig;
+
+        if (!enabled) {
+            close();
+            return;
+        }
+
+        final long gen;
+        synchronized (workerLock) {
+            gen = ++generation;
+            accepting = true;
+            ensureWorkerLocked();
+        }
+        enqueueControl(() -> {
+            if (gen != generation) return;
+            openOnWorker(folder, name, configuredMaxMb);
+        });
+    }
+
+    void close() {
+        final long gen;
+        final Thread activeWorker;
+        synchronized (workerLock) {
+            gen = ++generation;
+            accepting = false;
+            activeSignature = "";
+            activeWorker = worker;
+            if (activeWorker == null || !workerRunning) {
+                return;
+            }
+        }
+        final CountDownLatch done = new CountDownLatch(1);
+        Runnable closer = () -> {
+            try {
+                if (gen == generation) {
+                    closeOnWorker();
+                }
+            } finally {
+                done.countDown();
+            }
+        };
+        if (!queue.offer(closer)) {
+            queue.clear();
+            queue.offer(closer);
+        }
+        try {
+            // Brief non-blocking grace window so fast local closes complete cleanly
+            // without ever stalling the main thread on slow SQLite checkpoints.
+            done.await(50L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    void flushForTest() {
+        synchronized (workerLock) {
+            if (worker == null || !workerRunning) return;
+        }
+        CountDownLatch latch = new CountDownLatch(1);
+        if (queue.offer(latch::countDown)) {
+            try {
+                latch.await(5L, TimeUnit.SECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void ensureWorkerLocked() {
+        if (worker != null && worker.isAlive() && workerRunning) return;
+        workerRunning = true;
+        Thread t = new Thread(this::workerLoop, "kantopay-audit");
+        t.setDaemon(true);
+        worker = t;
+        t.start();
+    }
+
+    private void workerLoop() {
+        try {
+            while (true) {
+                Runnable task = queue.poll(5L, TimeUnit.SECONDS);
+                if (task == null) {
+                    synchronized (workerLock) {
+                        if (queue.isEmpty() && !accepting) {
+                            closeOnWorker();
+                            workerRunning = false;
+                            worker = null;
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                try {
+                    task.run();
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } finally {
+            closeOnWorker();
+            synchronized (workerLock) {
+                workerRunning = false;
+                if (Thread.currentThread() == worker) {
+                    worker = null;
+                }
+            }
+        }
+    }
+
+    private void enqueueControl(Runnable r) {
+        if (!queue.offer(r)) {
+            warnDropped();
+        }
+    }
+
+    private void enqueueWrite(Runnable r) {
+        if (!accepting) return;
+        if (!queue.offer(r)) {
+            warnDropped();
+        }
+    }
+
+    private void warnDropped() {
+        if (core == null) return;
+        long now = System.currentTimeMillis();
+        long prev = lastDropWarnMs.get();
+        if (now - prev >= 30_000L && lastDropWarnMs.compareAndSet(prev, now)) {
+            core.log().warning("Audit trail queue full (" + QUEUE_CAP + " entries); dropping excess entries to protect memory.");
+        }
+    }
+
+    // Recording
+
+    void record(Delivery d, boolean delivered, String error, String run) {
+        String status = (d.testMode ? "TEST-" : "")
+                + (d.revoke ? (delivered ? "REVOKED" : "REVOKE-FAILED") : (delivered ? "DELIVERED" : "FAILED"));
+        String reason = d.revoke ? (error == null ? d.reason : d.reason + ": " + error) : error;
+        String now = LocalDateTime.now().format(STAMP);
+        recordRecent(now, status, d.testMode, d.player, d.label(), d.price, run, reason, !delivered);
+        final long epochMs = System.currentTimeMillis();
+        final String player = d.player;
+        final String label = d.label();
+        final String price = d.price;
+        final String id = d.id;
+        final String tx = d.transaction;
+        final boolean test = d.testMode;
+        final long gen = generation;
+        enqueueWrite(() -> {
+            if (gen != generation) return;
+            writeOnWorker(now, epochMs, status, test, player, label, price, id, tx, run, reason);
+        });
+    }
+
+    void recordStaffTest(String actor, String target, String command, boolean ok, String error) {
+        String reason = ok ? error : (error == null ? "command threw" : error);
+        String now = LocalDateTime.now().format(STAMP);
+        String product = "(test-delivery by " + actor + ")";
+        recordRecent(now, "STAFF-TEST", true, target, product, null, command, reason, !ok);
+        final long epochMs = System.currentTimeMillis();
+        final long gen = generation;
+        enqueueWrite(() -> {
+            if (gen != generation) return;
+            writeOnWorker(now, epochMs, "STAFF-TEST", true, target, product, null, "staff-test", null, command, reason);
+        });
+    }
+
+    private void recordRecent(String now, String status, boolean test, String player, String product,
+                              String price, String command, String reason, boolean failed) {
+        synchronized (recent) {
+            recent.addFirst(new Entry(now, status, player, product, price, command, reason, test, failed));
+            while (recent.size() > RECENT_CAP) {
+                recent.removeLast();
+            }
+        }
+    }
+
+    java.util.List<Entry> recentDeliveries() {
+        synchronized (recent) {
+            return new java.util.ArrayList<>(recent);
+        }
+    }
+
+    void recordItemOp(String actor, String op, String itemId, String detail, String transaction) {
+        String now = LocalDateTime.now().format(STAMP);
+        final long epochMs = System.currentTimeMillis();
+        final long gen = generation;
+        enqueueWrite(() -> {
+            if (gen != generation) return;
+            writeOnWorker(now, epochMs, op, false, actor, itemId, null, itemId, transaction, detail, null);
+        });
+    }
+
+    // Worker-thread methods
+
+    private void openOnWorker(File folder, String name, int configuredMaxMb) {
+        closeOnWorker();
+        this.maxMb = configuredMaxMb;
+        String effectiveName = name;
+        String ext = effectiveName.contains(".")
+                ? effectiveName.substring(effectiveName.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT)
+                : "";
         Mode wanted = "json".equals(ext) ? Mode.JSON
                 : ("db".equals(ext) || "sqlite".equals(ext) || "sqlite3".equals(ext)) ? Mode.SQLITE
                 : Mode.TEXT;
 
         if (wanted == Mode.SQLITE && !sqliteAvailable()) {
-            String fallback = name.substring(0, name.lastIndexOf('.')) + ".log";
-            core.log().warning("audit.file is '" + name + "', but this server has no SQLite JDBC driver "
+            String fallback = effectiveName.substring(0, effectiveName.lastIndexOf('.')) + ".log";
+            core.log().warning("audit.file is '" + effectiveName + "', but this server has no SQLite JDBC driver "
                     + "(Bukkit/Spigot/Paper bundle one; Velocity, Fabric, NeoForge and Forge do not). "
                     + "Writing plain text to '" + fallback + "' instead - rename audit.file to end in "
                     + ".log or .json to silence this.");
-            name = fallback;
+            effectiveName = fallback;
             wanted = Mode.TEXT;
         }
 
-        file = new File(core.platform.dataFolder(), name);
+        file = new File(folder, effectiveName);
         try {
             File dir = file.getParentFile();
             if (dir != null && !dir.exists() && !dir.mkdirs()) {
                 throw new java.io.IOException("could not create " + dir);
             }
             if (wanted == Mode.SQLITE) {
-                mode = Mode.SQLITE;
-                if (core.platform.isEnabled()) {
-                    final int myEpoch = ++openEpoch;
-                    final File target = file;
-                    core.platform.async(() -> openSqliteAsync(target, myEpoch));
-                    return;
-                }
-                openSqlite();
+                openSqliteOnWorker();
             } else {
                 writer = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(file, true), StandardCharsets.UTF_8));
                 writtenBytes = file.length();
@@ -122,23 +339,14 @@ final class AuditLog {
             mode = wanted;
             core.log().info("Audit trail: " + mode.name().toLowerCase(Locale.ROOT) + " -> " + file.getName());
         } catch (Throwable t) {
-            mode = Mode.OFF;
+            closeOnWorker();
             core.log().warning("Audit trail disabled: could not open " + file + " (" + t + "). "
                     + "Deliveries still run and are still logged to the console.");
         }
     }
 
-    synchronized void close() {
-        openEpoch++;
-        try {
-            if (insert != null) insert.close();
-        } catch (Throwable ignored) {
-            // closing a broken handle is not worth reporting
-        }
-        try {
-            if (db != null) db.close();
-        } catch (Throwable ignored) {
-        }
+    private void closeOnWorker() {
+        closeQuietly(insert, db);
         try {
             if (writer != null) writer.close();
         } catch (Throwable ignored) {
@@ -149,62 +357,12 @@ final class AuditLog {
         mode = Mode.OFF;
     }
 
-    // Recording
-
-    /**
-     * A real delivery, at the moment it is recorded (and therefore about to be acked). A removal
-     * reads REVOKED or REVOKE-FAILED, with why it was taken back in the reason column.
-     */
-    synchronized void record(Delivery d, boolean delivered, String error, String run) {
-        String status = (d.testMode ? "TEST-" : "")
-                + (d.revoke ? (delivered ? "REVOKED" : "REVOKE-FAILED") : (delivered ? "DELIVERED" : "FAILED"));
-        String reason = d.revoke ? (error == null ? d.reason : d.reason + ": " + error) : error;
-        recordRecent(status, d.testMode, d.player, d.label(), d.price, run, reason, !delivered);
-        write(status, d.testMode, d.player, d.label(), d.price, d.id, d.transaction, run, reason);
-    }
-
-    /**
-     * A staff member's /kantopay test-delivery. It runs a command through the real
-     * dispatch path without a purchase, so it belongs in the trail too - marked as
-     * staff-run, never as a sale, with the operator's name as the actor.
-     */
-    synchronized void recordStaffTest(String actor, String target, String command, boolean ok, String error) {
-        String reason = ok ? error : (error == null ? "command threw" : error);
-        recordRecent("STAFF-TEST", true, target, "(test-delivery by " + actor + ")", null, command, reason, !ok);
-        write("STAFF-TEST", true, target, "(test-delivery by " + actor + ")", null,
-                "staff-test", null, command, reason);
-    }
-
-    private void recordRecent(String status, boolean test, String player, String product,
-                              String price, String command, String reason, boolean failed) {
-        String now = LocalDateTime.now().format(STAMP);
-        recent.addFirst(new Entry(now, status, player, product, price, command, reason, test, failed));
-        while (recent.size() > RECENT_CAP) {
-            recent.removeLast();
-        }
-    }
-
-    synchronized java.util.List<Entry> recentDeliveries() {
-        return new java.util.ArrayList<>(recent);
-    }
-
-    /**
-     * A catalog change: import, edit, delete, kit, or a give. Same trail as a delivery,
-     * because "who added this item and when" is the other half of a chargeback argument.
-     * {@code op} is the status column (ITEM-IMPORT, ITEM-EDIT, ITEM-DELETE, KIT-CREATE,
-     * KIT-EDIT, ITEM-GIVE); the actor goes in the player column, and a give the delivery loop
-     * ran carries the purchase's transaction.
-     */
-    synchronized void recordItemOp(String actor, String op, String itemId, String detail, String transaction) {
-        write(op, false, actor, itemId, null, itemId, transaction, detail, null);
-    }
-
-    private void write(String status, boolean test, String player, String product, String price,
-                       String id, String transaction, String command, String reason) {
+    private void writeOnWorker(String now, long epochMs, String status, boolean test, String player,
+                               String product, String price, String id, String transaction,
+                               String command, String reason) {
         if (mode == Mode.OFF) return;
-        String now = LocalDateTime.now().format(STAMP);
         try {
-            maybeRotate();
+            maybeRotateOnWorker();
             switch (mode) {
                 case TEXT: {
                     String line = now + " | " + status + " | " + n(player) + " | " + n(product) + " | "
@@ -216,11 +374,9 @@ final class AuditLog {
                     break;
                 }
                 case JSON: {
-                    // Gson, not string concatenation: a product name or a command can contain
-                    // a quote, and a half-escaped audit record is worse than none.
                     JsonObject o = new JsonObject();
                     o.addProperty("time", now);
-                    o.addProperty("epoch", System.currentTimeMillis());
+                    o.addProperty("epoch", epochMs);
                     o.addProperty("status", status);
                     o.addProperty("test", test);
                     o.addProperty("player", player);
@@ -239,10 +395,10 @@ final class AuditLog {
                 }
                 case SQLITE:
                     if (db == null || insert == null) {
-                        openSqlite();
+                        openSqliteOnWorker();
                     }
                     insert.setString(1, now);
-                    insert.setLong(2, System.currentTimeMillis());
+                    insert.setLong(2, epochMs);
                     insert.setString(3, status);
                     insert.setInt(4, test ? 1 : 0);
                     insert.setString(5, player);
@@ -259,18 +415,14 @@ final class AuditLog {
                     break;
             }
         } catch (Throwable t) {
-            // One report, then stop trying: a delivery must never fail because the audit
-            // file is full, locked or on a dead disk.
             core.log().warning("Audit trail write failed (" + t + "); disabling it until the next "
                     + "/kantopay reload. Deliveries are unaffected and still logged to the console.");
-            close();
+            closeOnWorker();
         }
     }
 
-    private void maybeRotate() throws Exception {
-        if (writer == null || file == null) return;
-        int maxMb = core.config().getInt("audit.max-mb", 10);
-        if (maxMb <= 0) return;
+    private void maybeRotateOnWorker() throws Exception {
+        if (writer == null || file == null || maxMb <= 0) return;
         long limit = maxMb * 1024L * 1024L;
         if (writtenBytes < limit) return;
         writer.close();
@@ -284,50 +436,19 @@ final class AuditLog {
     }
 
     private static String n(String s) {
-        return s == null || s.isEmpty() ? "-" : s.replace('|', '/').replace('\n', ' ');
+        return s == null || s.isEmpty() ? "-" : s.replace('|', '/').replace('\r', ' ').replace('\n', ' ');
     }
-
-    // SQLite
 
     private static boolean sqliteAvailable() {
         try {
-            Class.forName("org.sqlite.JDBC");
+            Class.forName("org.sqlite.JDBC", false, AuditLog.class.getClassLoader());
             return true;
         } catch (Throwable t) {
             return false;
         }
     }
 
-    private void openSqliteAsync(File target, int myEpoch) {
-        Connection openedDb = null;
-        PreparedStatement openedInsert = null;
-        try {
-            Class.forName("org.sqlite.JDBC");
-            openedDb = DriverManager.getConnection("jdbc:sqlite:" + target.getAbsolutePath());
-            initSqliteSchema(openedDb);
-            openedInsert = prepareInsert(openedDb);
-        } catch (Throwable t) {
-            closeQuietly(openedInsert, openedDb);
-            synchronized (this) {
-                if (myEpoch != openEpoch || mode != Mode.SQLITE) return;
-                mode = Mode.OFF;
-            }
-            core.log().warning("Audit trail disabled: could not open " + target + " (" + t + "). "
-                    + "Deliveries still run and are still logged to the console.");
-            return;
-        }
-        synchronized (this) {
-            if (myEpoch != openEpoch || mode != Mode.SQLITE || db != null) {
-                closeQuietly(openedInsert, openedDb);
-                return;
-            }
-            db = openedDb;
-            insert = openedInsert;
-        }
-        core.log().info("Audit trail: sqlite -> " + target.getName());
-    }
-
-    private void openSqlite() throws Exception {
+    private void openSqliteOnWorker() throws Exception {
         Class.forName("org.sqlite.JDBC");
         Connection openedDb = DriverManager.getConnection("jdbc:sqlite:" + file.getAbsolutePath());
         try {
@@ -343,9 +464,9 @@ final class AuditLog {
 
     private static void initSqliteSchema(Connection conn) throws Exception {
         try (Statement s = conn.createStatement()) {
-            // No unique index on delivery_id: one delivery can legitimately appear twice
-            // (held, then delivered; or failed, then redelivered). The trail records
-            // attempts, not final state.
+            s.execute("PRAGMA busy_timeout=5000");
+            s.execute("PRAGMA journal_mode=WAL");
+            s.execute("PRAGMA synchronous=NORMAL");
             s.executeUpdate("CREATE TABLE IF NOT EXISTS deliveries ("
                     + "time TEXT NOT NULL, epoch INTEGER NOT NULL, status TEXT NOT NULL, "
                     + "test INTEGER NOT NULL, player TEXT, product TEXT, price TEXT, "

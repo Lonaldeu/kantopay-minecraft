@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "id": "kantopay",
-  "version": "3.13.0",
+  "version": "3.14.0",
   "name": "KantoPay",
   "description": "KantoPay store deliveries, chest-menu shop, QR Ph checkout, status and redeliver on a Fabric server.",
   "authors": ["lonaldeo"],
-  "license": "All Rights Reserved",
+  "license": "GPL-3.0",
   "environment": "server",
   "entrypoints": {
     "server": ["dev.lonaldeo.kantopay.KantoPayFabric"]

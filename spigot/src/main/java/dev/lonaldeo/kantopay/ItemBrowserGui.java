@@ -21,6 +21,12 @@ final class ItemBrowserGui implements KantoPayGui {
 
     private static final int PER_PAGE = 45;
     private static final long DELETE_ARM_MS = 10_000L;
+    private static final int MAX_PREVIEW_CACHE = 128;
+    private static final Map<String, ItemStack> PREVIEW_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+
+    static void clearPreviewCache() {
+        PREVIEW_CACHE.clear();
+    }
 
     private final int page;
     private final Map<Integer, String> slotToItemId = new HashMap<>();
@@ -109,6 +115,17 @@ final class ItemBrowserGui implements KantoPayGui {
     }
 
     private static ItemStack renderEntry(ItemDefinition d) {
+        String cacheKey = d.id + "|" + (d.updatedAt == null ? "" : d.updatedAt) + "|"
+                + (d.data == null ? 0 : d.data.hashCode()) + "|" + (d.isKit() ? d.kit.hashCode() : 0);
+        ItemStack cached = PREVIEW_CACHE.get(cacheKey);
+        if (cached != null) return cached.clone();
+        ItemStack built = buildEntry(d);
+        if (PREVIEW_CACHE.size() >= MAX_PREVIEW_CACHE) PREVIEW_CACHE.clear();
+        PREVIEW_CACHE.put(cacheKey, built.clone());
+        return built;
+    }
+
+    private static ItemStack buildEntry(ItemDefinition d) {
         if (d.isKit()) {
             ItemStack chest = KantoPayGui.styled(new ItemStack(Material.CHEST),
                     "&6[Kit] &f" + Chat.sanitize(d.label()),

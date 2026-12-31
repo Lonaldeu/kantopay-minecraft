@@ -115,37 +115,54 @@ final class LeaderboardSignManager implements Listener {
         }
     }
 
-    private synchronized void save() {
-        JsonArray arr = new JsonArray();
-        for (SignEntry e : signs) {
-            JsonObject o = new JsonObject();
-            o.addProperty("world", e.world);
-            o.addProperty("x", e.x);
-            o.addProperty("y", e.y);
-            o.addProperty("z", e.z);
-            o.addProperty("kind", e.kind.name().toLowerCase(Locale.ROOT));
-            o.addProperty("rank", e.rank);
-            arr.add(o);
-        }
-        try {
-            File dir = file.getParentFile();
-            if (dir != null && !dir.exists()) dir.mkdirs();
-            File tmp = new File(file.getAbsolutePath() + ".tmp");
-            Files.write(tmp.toPath(), plugin.core.gson().toJson(arr).getBytes(StandardCharsets.UTF_8));
-            try {
-                Files.move(tmp.toPath(), file.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
-                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+    private final Object ioLock = new Object();
+
+    private void save() {
+        final String json;
+        synchronized (this) {
+            JsonArray arr = new JsonArray();
+            for (SignEntry e : signs) {
+                JsonObject o = new JsonObject();
+                o.addProperty("world", e.world);
+                o.addProperty("x", e.x);
+                o.addProperty("y", e.y);
+                o.addProperty("z", e.z);
+                o.addProperty("kind", e.kind.name().toLowerCase(Locale.ROOT));
+                o.addProperty("rank", e.rank);
+                arr.add(o);
             }
-        } catch (Exception ex) {
-            plugin.getLogger().warning("Could not save leaderboard-signs.json: " + ex.getMessage());
+            json = plugin.core.gson().toJson(arr);
+        }
+        if (plugin.isEnabled()) {
+            plugin.async(() -> writeJson(json));
+        } else {
+            writeJson(json);
+        }
+    }
+
+    private void writeJson(String json) {
+        synchronized (ioLock) {
+            try {
+                File dir = file.getParentFile();
+                if (dir != null && !dir.exists()) dir.mkdirs();
+                File tmp = new File(file.getAbsolutePath() + ".tmp");
+                Files.write(tmp.toPath(), json.getBytes(StandardCharsets.UTF_8));
+                try {
+                    Files.move(tmp.toPath(), file.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
+                    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                }
+            } catch (Exception ex) {
+                plugin.getLogger().warning("Could not save leaderboard-signs.json: " + ex.getMessage());
+            }
         }
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     @SuppressWarnings("deprecation") // SignChangeEvent.getLine/setLine across 1.8..1.21.11
     public void onSignChange(SignChangeEvent event) {
+        if (ShopSignListener.isBackSide(event)) return;
         String raw0 = event.getLine(0);
         if (raw0 == null) return;
         String clean0 = strip(raw0).toLowerCase(Locale.ROOT);
@@ -179,14 +196,15 @@ final class LeaderboardSignManager implements Listener {
         for (int i = 0; i < 4; i++) {
             event.setLine(i, lines[i]);
         }
+        ShopSignListener.tryWaxSign(plugin, b);
         player.sendMessage(Chat.color("&aLive leaderboard sign saved! &7Place a player head above or behind it for auto-updating skins."));
         plugin.core.stats.fetchServerWideAsync(this::refreshAll);
-        final Location loc = b.getLocation();
         plugin.syncLater(() -> refreshOne(entry), 2L);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBlockBreak(BlockBreakEvent event) {
+        if (signs.isEmpty()) return;
         Block b = event.getBlock();
         if (signs.removeIf(e -> e.matches(b))) {
             save();
@@ -199,6 +217,7 @@ final class LeaderboardSignManager implements Listener {
 
     @EventHandler
     public void onChunkLoad(ChunkLoadEvent event) {
+        if (signs.isEmpty()) return;
         Chunk chunk = event.getChunk();
         for (SignEntry e : signs) {
             if (e.inChunk(chunk)) {
@@ -209,7 +228,7 @@ final class LeaderboardSignManager implements Listener {
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onSignInteract(PlayerInteractEvent event) {
-        if (event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+        if (signs.isEmpty() || event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
         try {
             if (event.getHand() != EquipmentSlot.HAND) return;
         } catch (Throwable ignored) {
@@ -349,6 +368,11 @@ final class LeaderboardSignManager implements Listener {
         return null;
     }
 
+    void clearAll() {
+        signs.clear();
+        clearCache();
+    }
+
     void clearCache() {
         try {
             SpigotSkullHelper.clearCache();
@@ -359,16 +383,18 @@ final class LeaderboardSignManager implements Listener {
     @SuppressWarnings("deprecation") // Fallback to setOwner on 1.8..1.17
     private void updateAdjacentSkull(Block block, String playerName) {
         if (block == null) return;
+        String matName = block.getType().name();
+        if (!matName.contains("SKULL") && !matName.contains("HEAD")) return;
         BlockState state = block.getState();
         if (!(state instanceof Skull)) return;
+        Skull skull = (Skull) state;
         try {
-            if (SpigotSkullHelper.tryApplyAsync(plugin, block, playerName)) {
+            if (SpigotSkullHelper.tryApplyAsync(plugin, block, skull, playerName)) {
                 return;
             }
         } catch (Throwable ignored) {
             // Pre-1.18 Bukkit lacks PlayerProfile API - fall back below.
         }
-        Skull skull = (Skull) state;
         try {
             String current = skull.getOwner();
             if (current != null && current.equalsIgnoreCase(playerName)) return;
@@ -379,18 +405,47 @@ final class LeaderboardSignManager implements Listener {
         skull.update(true, false);
     }
 
+    private static final Method GET_BLOCK_DATA = findGetBlockData();
+    private static final Class<?> DIRECTIONAL_CLASS = findDirectionalClass();
+    private static final Method DIRECTIONAL_GET_FACING = findGetFacing(DIRECTIONAL_CLASS);
+
+    private static Method findGetBlockData() {
+        try {
+            return Block.class.getMethod("getBlockData");
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Class<?> findDirectionalClass() {
+        try {
+            return Class.forName("org.bukkit.block.data.Directional");
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Method findGetFacing(Class<?> dir) {
+        if (dir == null) return null;
+        try {
+            return dir.getMethod("getFacing");
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     @SuppressWarnings("deprecation") // Legacy org.bukkit.material.Sign fallback on 1.8..1.12
     private static Block findAttachedBlock(Block signBlock) {
-        try {
-            Method getBlockData = Block.class.getMethod("getBlockData");
-            Object data = getBlockData.invoke(signBlock);
-            Class<?> dirClass = Class.forName("org.bukkit.block.data.Directional");
-            if (dirClass.isInstance(data)) {
-                BlockFace facing = (BlockFace) dirClass.getMethod("getFacing").invoke(data);
-                return signBlock.getRelative(facing.getOppositeFace());
+        if (GET_BLOCK_DATA != null) {
+            try {
+                Object data = GET_BLOCK_DATA.invoke(signBlock);
+                if (DIRECTIONAL_CLASS != null && DIRECTIONAL_GET_FACING != null && DIRECTIONAL_CLASS.isInstance(data)) {
+                    BlockFace facing = (BlockFace) DIRECTIONAL_GET_FACING.invoke(data);
+                    return signBlock.getRelative(facing.getOppositeFace());
+                }
+                return null;
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
-            // Fall through to pre-1.13 material data
         }
         try {
             Object matData = signBlock.getState().getData();

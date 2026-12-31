@@ -60,6 +60,8 @@ public final class ShopEngine {
     private final KantoPayCore core;
     private final Map<String, Long> buyFirstSeen = new ConcurrentHashMap<>();
     private final Map<String, BuyerSession> sessions = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicInteger epoch = new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final int MAX_SESSIONS = 1024;
 
     private static final Set<String> RESERVED_BUY_CMDS = new HashSet<>(Arrays.asList(
             "kantopay", "kp", "kpbuy", "purchases", "redeliver", "renew", "gift",
@@ -86,12 +88,33 @@ public final class ShopEngine {
 
     BuyerSession session(String playerName) {
         if (playerName == null || playerName.isEmpty()) return new BuyerSession();
-        return sessions.computeIfAbsent(playerName.toLowerCase(Locale.ROOT), k -> new BuyerSession());
+        String key = playerName.toLowerCase(Locale.ROOT);
+        BuyerSession existing = sessions.get(key);
+        if (existing != null) return existing;
+        if (sessions.size() >= MAX_SESSIONS) {
+            sessions.entrySet().removeIf(e -> !core.platform.isOnline(e.getKey()));
+            if (sessions.size() >= MAX_SESSIONS) {
+                java.util.Iterator<String> it = sessions.keySet().iterator();
+                if (it.hasNext()) {
+                    it.next();
+                    it.remove();
+                }
+            }
+        }
+        return sessions.computeIfAbsent(key, k -> new BuyerSession());
     }
 
     BuyerSession existingSession(String playerName) {
         if (playerName == null || playerName.isEmpty()) return null;
         return sessions.get(playerName.toLowerCase(Locale.ROOT));
+    }
+
+    void stop() {
+        epoch.incrementAndGet();
+        fetching.set(false);
+        forceRefresh.set(false);
+        sessions.clear();
+        buyFirstSeen.clear();
     }
 
     void forgetPlayer(String playerName) {
@@ -401,13 +424,15 @@ public final class ShopEngine {
         if (!force && now - triedAt < SHOP_RETRY_MS) return;
         if (!fetching.compareAndSet(false, true)) return;
         triedAt = now;
+        final int myEpoch = epoch.get();
         core.platform.async(() -> {
             try {
                 do {
+                    if (myEpoch != epoch.get() || !core.platform.isEnabled()) return;
                     forceRefresh.set(false);
                     triedAt = System.currentTimeMillis();
                     fetch();
-                } while (forceRefresh.get());
+                } while (forceRefresh.get() && myEpoch == epoch.get() && core.platform.isEnabled());
             } finally {
                 fetching.set(false);
             }
@@ -577,8 +602,9 @@ public final class ShopEngine {
             StatsCache.PlayerStats ps = core.stats.player(viewerName);
             double effNum = ShopData.parseMoney(eff);
             if (ps != null && ps.found) {
-                Double cr = ps.creditByGroup.get(cp.cumulativeGroup);
-                String ownedName = ps.ownedProduct.get(cp.cumulativeGroup);
+                String gk = cp.cumulativeGroup.toLowerCase(Locale.ROOT);
+                Double cr = ps.creditByGroup.get(gk);
+                String ownedName = ps.ownedProduct.get(gk);
                 if ((effNum > 0 && cr != null && cr >= effNum - 0.005)
                         || (cp.name != null && cp.name.equalsIgnoreCase(ownedName))) {
                     return core.text("menu-already-owned", "&aAlready owned");
@@ -592,20 +618,29 @@ public final class ShopEngine {
     }
 
     void applyPromoCode(String playerName, String code, BiConsumer<String, String> callback) {
+        final boolean online = core.platform.isOnline(playerName);
         core.platform.async(() -> {
             String[] out = new String[2];
-            applyPromoCodeSync(playerName, code, out);
-            core.platform.sync(() -> callback.accept(out[0], out[1]));
+            applyPromoCodeSync(playerName, code, out, online);
+            if (core.platform.isEnabled()) {
+                core.platform.sync(() -> callback.accept(out[0], out[1]));
+            }
         });
     }
 
     void applyPromoCodeSync(String playerName, String code, String[] outOkErr) {
-        BuyerSession s = session(playerName);
+        applyPromoCodeSync(playerName, code, outOkErr, core.platform.isOnline(playerName));
+    }
+
+    void applyPromoCodeSync(String playerName, String code, String[] outOkErr, boolean online) {
         if (code == null || code.trim().isEmpty()
                 || "clear".equalsIgnoreCase(code.trim())
                 || "none".equalsIgnoreCase(code.trim())) {
-            s.promoCode = null;
-            s.promoFromLink = false;
+            BuyerSession existing = existingSession(playerName);
+            if (existing != null) {
+                existing.promoCode = null;
+                existing.promoFromLink = false;
+            }
             clearBuyWindow(playerName);
             outOkErr[0] = core.text("code-cleared", "&7Cleared promo code.");
             return;
@@ -623,8 +658,11 @@ public final class ShopEngine {
                 if (valid) {
                     String kind = KantoPayApi.optString(obj, "kind", "coupon");
                     boolean isCreator = "creator".equalsIgnoreCase(kind);
-                    s.promoCode = trimmed;
-                    s.promoFromLink = isCreator;
+                    if (online) {
+                        BuyerSession active = session(playerName);
+                        active.promoCode = trimmed;
+                        active.promoFromLink = isCreator;
+                    }
                     clearBuyWindow(playerName);
                     String creator = KantoPayApi.optString(obj, "creator", KantoPayApi.optString(obj, "code", trimmed));
                     if (isCreator) {
@@ -642,7 +680,7 @@ public final class ShopEngine {
                     return;
                 }
                 String msg = obj != null ? KantoPayApi.optString(obj, "message", KantoPayApi.optString(obj, "reason", null)) : null;
-                outOkErr[1] = "&c" + (msg != null && !msg.isEmpty() ? msg : "Invalid or inactive code.");
+                outOkErr[1] = "&c" + (msg != null && !msg.isEmpty() ? Chat.sanitize(msg) : "Invalid or inactive code.");
                 return;
             } catch (Exception ignored) {
             }
@@ -665,7 +703,7 @@ public final class ShopEngine {
                 return;
             }
             if (q.has("coupon_ok") && q.get("coupon_ok").isJsonPrimitive() && q.get("coupon_ok").getAsBoolean()) {
-                if (core.platform.isOnline(playerName)) {
+                if (online) {
                     BuyerSession active = session(playerName);
                     active.promoCode = trimmed;
                     active.promoFromLink = fromLink;
@@ -686,26 +724,35 @@ public final class ShopEngine {
             }
             if (attempt == 1) {
                 String msg = KantoPayApi.optString(q, "coupon_message", null);
-                outOkErr[1] = "&c" + (msg != null && !msg.isEmpty() ? msg : "Invalid or inactive code.");
+                outOkErr[1] = "&c" + (msg != null && !msg.isEmpty() ? Chat.sanitize(msg) : "Invalid or inactive code.");
                 return;
             }
         }
     }
 
     void applyGiftCard(String playerName, String code, BiConsumer<String, String> callback) {
+        final boolean online = core.platform.isOnline(playerName);
         core.platform.async(() -> {
             String[] out = new String[2];
-            applyGiftCardSync(playerName, code, out);
-            core.platform.sync(() -> callback.accept(out[0], out[1]));
+            applyGiftCardSync(playerName, code, out, online);
+            if (core.platform.isEnabled()) {
+                core.platform.sync(() -> callback.accept(out[0], out[1]));
+            }
         });
     }
 
     void applyGiftCardSync(String playerName, String code, String[] outOkErr) {
-        BuyerSession s = session(playerName);
+        applyGiftCardSync(playerName, code, outOkErr, core.platform.isOnline(playerName));
+    }
+
+    void applyGiftCardSync(String playerName, String code, String[] outOkErr, boolean online) {
         if (code == null || code.trim().isEmpty()
                 || "clear".equalsIgnoreCase(code.trim())
                 || "none".equalsIgnoreCase(code.trim())) {
-            s.giftCardCode = null;
+            BuyerSession existing = existingSession(playerName);
+            if (existing != null) {
+                existing.giftCardCode = null;
+            }
             clearBuyWindow(playerName);
             outOkErr[0] = core.text("giftcard-cleared", "&7Cleared gift card.");
             return;
@@ -723,7 +770,7 @@ public final class ShopEngine {
                 boolean valid = json != null && json.has("valid")
                         && json.get("valid").isJsonPrimitive() && json.get("valid").getAsBoolean();
                 if (valid) {
-                    if (core.platform.isOnline(playerName)) {
+                    if (online) {
                         session(playerName).giftCardCode = trimmed;
                     }
                     clearBuyWindow(playerName);
@@ -796,6 +843,10 @@ public final class ShopEngine {
     void startPurchase(String buyerName, String explicitGiftRecipient, String productId, String variantId,
                        boolean confirmedUnknown, Map<String, String> variables,
                        BiConsumer<ShopData.CheckoutResult, String> callback) {
+        BuyerSession pre = existingSession(buyerName);
+        String preGift = (explicitGiftRecipient != null && !explicitGiftRecipient.trim().isEmpty())
+                ? explicitGiftRecipient.trim() : (pre != null ? pre.giftRecipient : null);
+        final boolean recipientOnline = preGift != null && !preGift.isEmpty() && core.platform.isOnline(preGift);
         core.platform.async(() -> {
             BuyerSession existing = existingSession(buyerName);
             String promoCode = existing != null ? existing.promoCode : null;
@@ -808,7 +859,7 @@ public final class ShopEngine {
                 effectiveGift = null;
             }
 
-            if (effectiveGift != null && !confirmedUnknown && !core.platform.isOnline(effectiveGift)) {
+            if (effectiveGift != null && !confirmedUnknown && !recipientOnline) {
                 JsonObject q = postQuote(buyerName, productId, variantId, promoCode, promoFromLink, giftCardCode, effectiveGift);
                 if (q != null) {
                     if (q.has("blocked") && q.get("blocked").isJsonObject()) {
@@ -881,11 +932,18 @@ public final class ShopEngine {
     }
 
     void checkoutCart(String buyerName, BiConsumer<ShopData.CheckoutResult, String> callback) {
+        checkoutCart(buyerName, false, callback);
+    }
+
+    void checkoutCart(String buyerName, boolean confirmedUnknown, BiConsumer<ShopData.CheckoutResult, String> callback) {
         List<CartItem> snapshot = cartItems(buyerName);
         if (snapshot.isEmpty()) {
             deliverErr(callback, core.text("cart-empty", "&7Your cart is empty."));
             return;
         }
+        BuyerSession pre = existingSession(buyerName);
+        String preGift = pre != null ? pre.giftRecipient : null;
+        final boolean giftOnline = preGift != null && !preGift.isEmpty() && core.platform.isOnline(preGift);
         core.platform.async(() -> {
             BuyerSession existing = existingSession(buyerName);
             String promoCode = existing != null ? existing.promoCode : null;
@@ -894,6 +952,31 @@ public final class ShopEngine {
             String effectiveGift = existing != null ? existing.giftRecipient : null;
             if (effectiveGift != null && effectiveGift.equalsIgnoreCase(buyerName)) {
                 effectiveGift = null;
+            }
+
+            if (effectiveGift != null && !confirmedUnknown && !giftOnline) {
+                CartItem first = snapshot.get(0);
+                JsonObject q = postQuote(buyerName, first.productId, first.variantId,
+                        promoCode, promoFromLink, giftCardCode, effectiveGift);
+                if (q != null) {
+                    if (q.has("blocked") && q.get("blocked").isJsonObject()) {
+                        String msg = KantoPayApi.optString(q.getAsJsonObject("blocked"), "message", null);
+                        if (msg != null && !msg.isEmpty()) {
+                            deliverErr(callback, "&c" + Chat.sanitize(msg));
+                            return;
+                        }
+                    }
+                    boolean neverJoined = q.has("never_joined")
+                            && q.get("never_joined").isJsonPrimitive()
+                            && q.get("never_joined").getAsBoolean();
+                    if (neverJoined) {
+                        ShopData.CheckoutResult confirmRes = new ShopData.CheckoutResult(
+                                null, null, null, null, "Cart (" + snapshot.size() + " items)", false, true,
+                                effectiveGift, "cart", null);
+                        core.platform.sync(() -> callback.accept(confirmRes, null));
+                        return;
+                    }
+                }
             }
 
             JsonArray items = new JsonArray();
@@ -932,7 +1015,7 @@ public final class ShopEngine {
                 for (CartItem ci : snapshot) {
                     estTotal += parsePrice(catalog.get(ci.productId)) * ci.quantity;
                 }
-                core.analytics.trackCheckoutStart(buyerName, estTotal, null);
+                core.analytics.trackCheckoutStart(buyerName, estTotal, promoCode);
             }
             finishCheckoutResponse(buyerName, res, promoFromLink, true, effectiveGift, "cart", null, callback);
         });
@@ -1000,16 +1083,22 @@ public final class ShopEngine {
     }
 
     private String apiErrorMessage(KantoPayApi.Response res) {
-        if (res != null && res.body != null && !res.body.isEmpty()) {
+        if (res != null && res.code >= 400 && res.code < 500 && res.body != null && !res.body.isEmpty()) {
             try {
                 JsonObject obj = core.gson().fromJson(res.body, JsonObject.class);
                 if (obj != null) {
+                    String m = null;
                     if (obj.has("error") && obj.get("error").isJsonObject()) {
-                        String m = KantoPayApi.optString(obj.getAsJsonObject("error"), "message", null);
-                        if (m != null && !m.isEmpty()) return "&c" + m;
+                        m = KantoPayApi.optString(obj.getAsJsonObject("error"), "message", null);
                     }
-                    String m = KantoPayApi.optString(obj, "message", null);
-                    if (m != null && !m.isEmpty()) return "&c" + m;
+                    if (m == null || m.isEmpty()) {
+                        m = KantoPayApi.optString(obj, "message", null);
+                    }
+                    if (m != null && !m.isEmpty()) {
+                        String clean = Chat.sanitize(m).replace('\r', ' ').replace('\n', ' ').trim();
+                        if (clean.length() > 240) clean = clean.substring(0, 240);
+                        if (!clean.isEmpty()) return "&c" + clean;
+                    }
                 }
             } catch (Exception ignored) {
             }
@@ -1042,7 +1131,9 @@ public final class ShopEngine {
                 JsonObject json = core.gson().fromJson(res.body, JsonObject.class);
                 String url = KantoPayApi.optString(json, "discord_url", null);
                 String storeUrl = KantoPayApi.optString(json, "url", null);
-                if ((url == null || url.isEmpty()) && (storeUrl == null || storeUrl.isEmpty())) {
+                if (!Chat.isHttpUrl(url)) url = null;
+                if (!Chat.isHttpUrl(storeUrl)) storeUrl = null;
+                if (url == null && storeUrl == null) {
                     deliverErr(callback, core.text("link-unsupported", "&cDiscord linking is not available on this store yet."));
                     return;
                 }
@@ -1078,11 +1169,8 @@ public final class ShopEngine {
         if (buyFirstSeen.size() > BUY_DEDUPE_CAP) {
             buyFirstSeen.entrySet().removeIf(e -> nowMs - e.getValue() > BUY_DEDUPE_WINDOW_MS);
         }
-        Long firstSeen = buyFirstSeen.get(cacheKey);
-        if (firstSeen == null || nowMs - firstSeen > BUY_DEDUPE_WINDOW_MS) {
-            firstSeen = nowMs;
-            buyFirstSeen.put(cacheKey, firstSeen);
-        }
+        Long firstSeen = buyFirstSeen.compute(cacheKey, (k, existing) ->
+                (existing == null || nowMs - existing > BUY_DEDUPE_WINDOW_MS) ? nowMs : existing);
         String hashPart = suffix.length() == 0 ? "" : "-" + Integer.toHexString(suffix.toString().hashCode());
         return "buy-" + name + "-" + productId + variantPart + hashPart + "-" + firstSeen;
     }

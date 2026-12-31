@@ -17,6 +17,8 @@ import com.velocitypowered.api.scheduler.ScheduledTask;
 import net.kyori.adventure.key.Key;
 import net.kyori.adventure.sound.Sound;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.event.ClickEvent;
+import net.kyori.adventure.text.event.HoverEvent;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import net.kyori.adventure.title.Title;
@@ -88,6 +90,11 @@ public final class KantoPayVelocity implements Platform {
     public void onProxyShutdown(ProxyShutdownEvent event) {
         enabled = false;
         unregisterMiniPlaceholders();
+        try {
+            proxy.getCommandManager().unregister("kantopay");
+            proxy.getCommandManager().unregister("kp");
+        } catch (Throwable ignored) {
+        }
         core.disable();
         logger.info("KantoPay plugin disabled!");
     }
@@ -186,6 +193,7 @@ public final class KantoPayVelocity implements Platform {
 
     @Override
     public void async(Runnable task) {
+        if (!enabled) return;
         proxy.getScheduler().buildTask(this, task).schedule();
     }
 
@@ -196,6 +204,7 @@ public final class KantoPayVelocity implements Platform {
 
     @Override
     public Task asyncLater(Runnable task, long delayTicks) {
+        if (!enabled) return () -> {};
         final ScheduledTask t = proxy.getScheduler().buildTask(this, task)
                 .delay(Math.max(1L, delayTicks) * 50L, TimeUnit.MILLISECONDS)
                 .schedule();
@@ -204,6 +213,7 @@ public final class KantoPayVelocity implements Platform {
 
     @Override
     public void syncLater(Runnable task, long delayTicks) {
+        if (!enabled) return;
         asyncLater(task, delayTicks);
     }
 
@@ -248,6 +258,34 @@ public final class KantoPayVelocity implements Platform {
     public void sendMessage(String player, String text) {
         if (player == null || text == null) return;
         proxy.getPlayer(player).ifPresent(p -> p.sendMessage(render(text)));
+    }
+
+    @Override
+    public void sendClickableCommand(String player, String legacyText, String command, String hover) {
+        if (player == null || legacyText == null || legacyText.isEmpty()) return;
+        proxy.getPlayer(player).ifPresent(p -> {
+            Component comp = LEGACY.deserialize(Chat.color(legacyText));
+            if (command != null && !command.isEmpty()) {
+                comp = comp.clickEvent(ClickEvent.runCommand(command));
+                if (hover != null && !hover.isEmpty()) {
+                    comp = comp.hoverEvent(HoverEvent.showText(LEGACY.deserialize(Chat.color(hover))));
+                }
+            }
+            p.sendMessage(comp);
+        });
+    }
+
+    @Override
+    public void sendClickableUrl(String player, String legacyText, String url) {
+        if (player == null || legacyText == null || legacyText.isEmpty()) return;
+        proxy.getPlayer(player).ifPresent(p -> {
+            Component comp = LEGACY.deserialize(Chat.color(legacyText));
+            if (Chat.isHttpUrl(url)) {
+                comp = comp.clickEvent(ClickEvent.openUrl(url))
+                        .hoverEvent(HoverEvent.showText(LEGACY.deserialize("§7Open: §f" + url)));
+            }
+            p.sendMessage(comp);
+        });
     }
 
     // Legacy only, like Bukkit and the mod loaders. Every caller hands in finished legacy text
@@ -341,6 +379,7 @@ public final class KantoPayVelocity implements Platform {
 
     @Override
     public void notifyStaff(String legacyText) {
+        if (legacyText == null || legacyText.isEmpty()) return;
         // Legacy only, never MiniMessage or RichText: the line quotes the command that ran, and an
         // audit line must show "<red>" in a command as written, not color it.
         Component msg = LEGACY.deserialize(Chat.color(legacyText));

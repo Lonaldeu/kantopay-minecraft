@@ -57,14 +57,30 @@ final class DynamicMenuCommands {
     }
 
     synchronized void syncMenus(List<ShopData.Menu> menus) {
+        syncMenus(menus, false);
+    }
+
+    synchronized void syncMenus(List<ShopData.Menu> menus, boolean initialBoot) {
         CommandMap map = commandMap();
         if (map == null) return;
         Map<String, Command> known = knownCommands(map);
+        String prefix = plugin.getName().toLowerCase(Locale.ROOT);
 
         boolean connected = plugin.core.isConnected();
+        boolean registerAtBoot = initialBoot && plugin.core.api.hasKey();
+        boolean wantCommands = connected || registerAtBoot;
         Set<String> desiredBuy = new LinkedHashSet<>();
-        if (connected) {
+        if (wantCommands) {
             String primaryBuy = plugin.core.shop.activeBuyCommand();
+            if (primaryBuy == null && registerAtBoot) {
+                String cfgBuy = plugin.config().getString("buy-command", "auto");
+                String norm = cfgBuy == null ? "auto" : cfgBuy.trim().toLowerCase(Locale.ROOT);
+                if (norm.isEmpty() || "auto".equals(norm)) {
+                    primaryBuy = "buy";
+                } else if (!"none".equals(norm) && !"off".equals(norm) && !"disabled".equals(norm)) {
+                    primaryBuy = norm.startsWith("/") ? norm.substring(1) : norm;
+                }
+            }
             if (primaryBuy != null && !RESERVED.contains(primaryBuy)) {
                 desiredBuy.add(primaryBuy);
             }
@@ -75,7 +91,7 @@ final class DynamicMenuCommands {
 
         Set<String> desired = new HashSet<>();
         Map<String, ShopData.Menu> byCmd = new HashMap<>();
-        if (connected && menus != null) {
+        if (wantCommands && menus != null) {
             for (ShopData.Menu m : menus) {
                 if (!m.topCommand || m.command == null) continue;
                 String cmd = m.command.trim().toLowerCase(Locale.ROOT);
@@ -91,7 +107,7 @@ final class DynamicMenuCommands {
         while (bit.hasNext()) {
             Map.Entry<String, Command> e = bit.next();
             if (desiredBuy.contains(e.getKey())) continue;
-            unregisterOne(e.getKey(), e.getValue(), map, known);
+            unregisterOne(e.getKey(), e.getValue(), map, known, prefix);
             bit.remove();
             changed = true;
         }
@@ -101,7 +117,7 @@ final class DynamicMenuCommands {
         while (it.hasNext()) {
             Map.Entry<String, Command> e = it.next();
             if (desired.contains(e.getKey())) continue;
-            unregisterOne(e.getKey(), e.getValue(), map, known);
+            unregisterOne(e.getKey(), e.getValue(), map, known, prefix);
             it.remove();
             changed = true;
         }
@@ -118,7 +134,7 @@ final class DynamicMenuCommands {
                 continue;
             }
             Command wrapper = createBuyCommand(cmd);
-            if (map.register("kantopay", wrapper)) {
+            if (map.register(prefix, wrapper)) {
                 registeredBuy.put(cmd, wrapper);
                 changed = true;
             }
@@ -129,9 +145,9 @@ final class DynamicMenuCommands {
             String cmd = e.getKey();
             if (registered.containsKey(cmd)) continue;
             Command existing = map.getCommand(cmd);
-            if (existing != null) continue; // leave existing commands untouched
+            if (existing != null) continue;
             Command wrapper = createCommand(cmd, e.getValue().name);
-            if (map.register("kantopay", wrapper)) {
+            if (map.register(prefix, wrapper)) {
                 registered.put(cmd, wrapper);
                 changed = true;
             }
@@ -139,10 +155,10 @@ final class DynamicMenuCommands {
 
         boolean connChanged = (lastConnected != connected);
         lastConnected = connected;
-        if (changed) {
+        if (changed && !initialBoot) {
             scheduleCommandSync();
-        } else if (connChanged) {
-            refreshOnlinePlayerCommands();
+        } else if (connChanged && !initialBoot) {
+            refreshOnlinePlayerCommands(plugin);
         }
     }
 
@@ -171,17 +187,19 @@ final class DynamicMenuCommands {
         syncScheduled = false;
         lastConnected = false;
         CommandMap map = commandMap();
+        String prefix = plugin.getName().toLowerCase(Locale.ROOT);
         if (map != null) {
             Map<String, Command> known = knownCommands(map);
             for (Map.Entry<String, Command> e : registered.entrySet()) {
-                unregisterOne(e.getKey(), e.getValue(), map, known);
+                unregisterOne(e.getKey(), e.getValue(), map, known, prefix);
             }
             for (Map.Entry<String, Command> e : registeredBuy.entrySet()) {
-                unregisterOne(e.getKey(), e.getValue(), map, known);
+                unregisterOne(e.getKey(), e.getValue(), map, known, prefix);
             }
         }
         registered.clear();
         registeredBuy.clear();
+        warnedCollisions.clear();
     }
 
     private Command createBuyCommand(String cmdName) {
@@ -197,7 +215,7 @@ final class DynamicMenuCommands {
             }
         };
         cmd.setDescription("Open the store, a specific menu, or start a purchase");
-        cmd.setUsage("/" + cmdName + " [help|menu|product...|products|cart|gift|renew|link|goals|purchases|claim|code|giftcard]");
+        cmd.setUsage("/" + cmdName + " [help|menu|product...|products|cart|gift|top|renew|link|goals|purchases|claim|code|giftcard]");
         cmd.setPermission("kantopay.buy");
         return cmd;
     }
@@ -231,9 +249,10 @@ final class DynamicMenuCommands {
         return cmd;
     }
 
-    private static void unregisterOne(String name, Command cmd, CommandMap map, Map<String, Command> known) {
+    private static void unregisterOne(String name, Command cmd, CommandMap map, Map<String, Command> known, String prefix) {
         if (known != null) {
             if (known.get(name) == cmd) known.remove(name);
+            if (known.get(prefix + ":" + name) == cmd) known.remove(prefix + ":" + name);
             if (known.get("kantopay:" + name) == cmd) known.remove("kantopay:" + name);
         }
         try {
@@ -289,13 +308,22 @@ final class DynamicMenuCommands {
         }
     }
 
-    private static void refreshOnlinePlayerCommands() {
+    private static void refreshOnlinePlayerCommands(KantoPayPlugin plugin) {
         if (UPDATE_COMMANDS_METHOD == null) return;
         try {
             for (Player p : Bukkit.getOnlinePlayers()) {
-                try {
-                    UPDATE_COMMANDS_METHOD.invoke(p);
-                } catch (Throwable ignored) {
+                if (FoliaScheduler.PRESENT) {
+                    plugin.syncFor(p, () -> {
+                        try {
+                            UPDATE_COMMANDS_METHOD.invoke(p);
+                        } catch (Throwable ignored) {
+                        }
+                    });
+                } else {
+                    try {
+                        UPDATE_COMMANDS_METHOD.invoke(p);
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
         } catch (Throwable ignored) {

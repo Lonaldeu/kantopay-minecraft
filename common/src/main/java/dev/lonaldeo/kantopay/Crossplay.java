@@ -28,6 +28,8 @@ final class Crossplay {
     // name -> the object to report for them. A map, so a player who joins twice while a
     // batch waits is reported once, with their latest name spelling.
     private final Map<String, JsonObject> queue = new LinkedHashMap<>();
+    private final java.util.concurrent.atomic.AtomicInteger epoch = new java.util.concurrent.atomic.AtomicInteger(0);
+    private volatile Platform.Task flushTask;
     private boolean flushScheduled;
 
     // Last accepted Floodgate report; re-sent on the next join batch if reporting fails or Floodgate loads late.
@@ -158,24 +160,38 @@ final class Crossplay {
         }
     }
 
+    void stop() {
+        epoch.incrementAndGet();
+        Platform.Task t = flushTask;
+        flushTask = null;
+        if (t != null) t.cancel();
+        synchronized (queue) {
+            queue.clear();
+            flushScheduled = false;
+        }
+    }
+
     private void scheduleFlush() {
         synchronized (queue) {
             if (flushScheduled) return;
             flushScheduled = true;
         }
-        core.platform.asyncLater(this::flush, FLUSH_DELAY_TICKS);
+        final int myEpoch = epoch.get();
+        flushTask = core.platform.asyncLater(() -> flush(myEpoch), FLUSH_DELAY_TICKS);
     }
 
     // POST /server/players. Call it from an async task only.
-    private void flush() {
+    private void flush(int myEpoch) {
         if (core.testMode) return;
         List<JsonObject> batch;
         synchronized (queue) {
             flushScheduled = false;
+            flushTask = null;
             if (queue.isEmpty()) return;
             batch = new ArrayList<>(queue.values());
             queue.clear();
         }
+        if (myEpoch != epoch.get() || !core.platform.isEnabled()) return;
         if (!core.api.hasKey() || core.poller.isSuspended() || System.currentTimeMillis() < rateLimitedUntilMs) {
             return;
         }

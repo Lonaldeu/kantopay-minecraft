@@ -49,7 +49,7 @@ interface KantoPayGui extends InventoryHolder {
     }
 
     static ItemStack filler() {
-        ItemStack pane = MenuGui.baseItem("GRAY_STAINED_GLASS_PANE", Material.GLASS_PANE);
+        ItemStack pane = MenuGui.baseItem("GRAY_STAINED_GLASS_PANE", Material.PAPER);
         ItemMeta meta = pane.getItemMeta();
         if (meta != null) {
             meta.setDisplayName("§r");

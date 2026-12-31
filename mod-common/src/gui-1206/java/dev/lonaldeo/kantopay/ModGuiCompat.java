@@ -35,7 +35,7 @@ final class ModGuiCompat {
 
     @FunctionalInterface
     interface SlotClickHandler {
-        void onClick(int slot);
+        void onClick(int slot, boolean rightClick);
     }
 
     private ModGuiCompat() {
@@ -98,8 +98,9 @@ final class ModGuiCompat {
             public void clicked(int slotId, int button, ClickType clickType, Player who) {
                 setCarried(ItemStack.EMPTY);
                 sendAllDataToRemote();
-                if (slotId >= 0 && slotId < r * 9) {
-                    onClick.onClick(slotId);
+                if (clickType == ClickType.PICKUP && (button == 0 || button == 1)
+                        && slotId >= 0 && slotId < r * 9) {
+                    onClick.onClick(slotId, button == 1);
                 }
             }
         }, title));

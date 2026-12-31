@@ -26,11 +26,21 @@ final class SpigotCommandSendGuard {
                 Player p = event.getPlayer();
                 boolean isAdmin = p.hasPermission("kantopay.admin");
                 boolean isItemStaff = p.hasPermission("kantopay.item");
+                boolean canBuy = p.hasPermission("kantopay.buy");
+                boolean canPurchases = p.hasPermission("kantopay.purchases") || p.hasPermission("kantopay.purchases.others");
+                boolean canRedeliver = p.hasPermission("kantopay.redeliver") || p.hasPermission("kantopay.redeliver.others");
                 boolean primaryBuyActive = plugin.dynamicCommands.hasActiveBuyCommand();
                 boolean shopConnected = plugin.core.isConnected();
                 String ns = plugin.getName();
-                event.getCommands().removeIf(cmd ->
-                        CommandHelp.shouldHideRootCommand(cmd, ns, isAdmin, isItemStaff, primaryBuyActive, shopConnected));
+                event.getCommands().removeIf(cmd -> {
+                    if (CommandHelp.shouldHideRootCommand(cmd, ns, isAdmin, isItemStaff, primaryBuyActive, shopConnected)) {
+                        return true;
+                    }
+                    String lower = cmd.toLowerCase(java.util.Locale.ROOT);
+                    return ("kpbuy".equals(lower) && !canBuy)
+                            || ("purchases".equals(lower) && !canPurchases)
+                            || ("redeliver".equals(lower) && !canRedeliver);
+                });
             }
         }, plugin);
     }
